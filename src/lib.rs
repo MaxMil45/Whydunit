@@ -5,3 +5,4 @@ pub mod model;
 pub mod policy;
 pub mod search;
 pub mod strace;
+pub mod verdict;
