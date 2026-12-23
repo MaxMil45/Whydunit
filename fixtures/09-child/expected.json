@@ -1,0 +1,20 @@
+{
+  "env": [],
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "child.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "parent"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "child.test": "NotObserved"
+  }
+}

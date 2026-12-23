@@ -1,0 +1,32 @@
+{
+  "env": [],
+  "findings": [
+    {
+      "behaviour": {
+        "Read": "/home/node/.aws/credentials"
+      },
+      "causes": [
+        [
+          {
+            "Package": "encoder"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Connect": "encoded.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "encoder"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "encoded.test": "Influences"
+  }
+}

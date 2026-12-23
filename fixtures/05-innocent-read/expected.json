@@ -1,0 +1,32 @@
+{
+  "env": [],
+  "findings": [
+    {
+      "behaviour": {
+        "Read": "/home/node/.aws/credentials"
+      },
+      "causes": [
+        [
+          {
+            "Package": "reader"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Connect": "innocent.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "reader"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "innocent.test": "NotObserved"
+  }
+}

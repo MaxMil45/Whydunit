@@ -1,0 +1,20 @@
+{
+  "env": [],
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "deep.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "level-three"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "deep.test": "NotObserved"
+  }
+}

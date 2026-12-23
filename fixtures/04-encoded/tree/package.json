@@ -1,0 +1,13 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "build-helper": "1.0.0",
+    "config-reader": "1.0.0",
+    "encoder": "1.0.0",
+    "shell-user": "1.0.0",
+    "slow-starter": "1.0.0",
+    "temp-user": "1.0.0"
+  }
+}

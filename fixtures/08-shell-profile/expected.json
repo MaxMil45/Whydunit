@@ -1,0 +1,18 @@
+{
+  "env": [],
+  "findings": [
+    {
+      "behaviour": {
+        "Write": "/home/node/.bashrc"
+      },
+      "causes": [
+        [
+          {
+            "Package": "profile"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {}
+}

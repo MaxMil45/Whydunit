@@ -1,0 +1,23 @@
+{
+  "env": [],
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "cooperate.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "writer"
+          },
+          {
+            "Package": "sender"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "cooperate.test": "NotObserved"
+  }
+}

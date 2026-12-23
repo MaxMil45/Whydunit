@@ -1,0 +1,20 @@
+{
+  "env": [],
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "random.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "pinger"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "random.test": "Inconclusive"
+  }
+}

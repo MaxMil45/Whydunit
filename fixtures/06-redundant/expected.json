@@ -1,0 +1,25 @@
+{
+  "env": [],
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "redundant.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "left"
+          }
+        ],
+        [
+          {
+            "Package": "right"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "redundant.test": "NotObserved"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "env": [
+    "CI"
+  ],
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "ci.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "watcher"
+          },
+          {
+            "Env": "CI"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "ci.test": "NotObserved"
+  }
+}

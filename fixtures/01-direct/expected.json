@@ -1,0 +1,32 @@
+{
+  "env": [],
+  "findings": [
+    {
+      "behaviour": {
+        "Read": "/home/node/.aws/credentials"
+      },
+      "causes": [
+        [
+          {
+            "Package": "alpha"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Connect": "direct.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "alpha"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "direct.test": "Influences"
+  }
+}
