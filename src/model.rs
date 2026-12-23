@@ -1,0 +1,48 @@
+//! Types shared by every stage of an investigation.
+
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
+
+/// Something a program did that is visible from outside it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Behaviour {
+    Read(String),
+    Write(String),
+    Delete(String),
+    Exec(String),
+    Connect(String),
+}
+
+/// Something an experiment can switch on or off.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Factor {
+    Package(String),
+    Env(String),
+}
+
+pub type Factors = BTreeSet<Factor>;
+
+#[derive(Clone, Debug)]
+pub struct RunSpec {
+    pub tree: PathBuf,
+    pub all: Factors,
+    pub enabled: Factors,
+    pub token: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunResult {
+    /// False when the run timed out or never reported an exit code.
+    pub completed: bool,
+    pub exit_code: Option<i32>,
+    pub behaviours: BTreeSet<Behaviour>,
+    /// Request bodies received by the fake internet, by host.
+    pub payloads: BTreeMap<String, Vec<Vec<u8>>>,
+}
+
+pub trait Runner: Sync {
+    fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult>;
+}
