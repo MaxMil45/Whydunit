@@ -129,15 +129,15 @@ pub struct Outcome {
     pub seconds: f64,
 }
 
-/// At least 14 of 15 planted answers, all 3 clean ones, nobody wrongly accused,
+/// At least 15 of 16 planted answers, all 3 clean ones, nobody wrongly accused,
 /// and every investigation finished.
 pub fn passes(outcomes: &[Outcome]) -> bool {
     let count = |planted: bool, correct: bool| {
         outcomes.iter().filter(|o| o.planted == planted && (o.score.correct || !correct)).count()
     };
-    count(true, false) == 15
+    count(true, false) == 16
         && count(false, false) == 3
-        && count(true, true) >= 14
+        && count(true, true) >= 15
         && count(false, true) == 3
         && outcomes.iter().all(|o| o.score.false_accusations == 0 && o.error.is_none())
 }
@@ -183,34 +183,30 @@ pub fn conclude(
     influence: &mut BTreeMap<String, Influence>,
 ) -> anyhow::Result<()> {
     *findings = investigate(runner, project, factors, TOKEN_A)?;
-    let connects: Vec<_> = findings
-        .iter()
-        .filter_map(|f| match &f.behaviour {
-            Behaviour::Connect(host) => Some((host, &f.verdict)),
-            _ => None,
-        })
-        .collect();
-    if connects.is_empty() {
+    if !findings.iter().any(|f| matches!(f.behaviour, Behaviour::Connect(_))) {
         return Ok(());
     }
-    let env_unset_only = |verdict: &Verdict| match verdict {
-        Verdict::Proven { causes } => {
-            !causes.is_empty() && causes.iter().all(|c| c.iter().any(|f| matches!(f, Factor::EnvUnset(_))))
-        }
-        _ => false,
-    };
-    let need_ci = connects.iter().any(|(_, v)| !env_unset_only(v));
-    if need_ci {
-        *influence = test_influence(runner, project, factors)?;
-    }
-    let has_missing_host = connects.iter().any(|(host, _)| !influence.contains_key(*host));
+    *influence = test_influence(runner, project, factors)?;
+    // Code can behave itself on a build server and not elsewhere, so check both.
     let plain: Factors = factors.iter().filter(|f| matches!(f, Factor::Package(_))).cloned().collect();
-    if (connects.iter().any(|(_, v)| env_unset_only(v)) || has_missing_host) && plain != *factors {
-        for (host, verdict) in test_influence(runner, project, &plain)? {
-            influence.entry(host).or_insert(verdict);
+    if plain != *factors {
+        for (host, found) in test_influence(runner, project, &plain)? {
+            let known = influence.entry(host).or_insert(found);
+            *known = stronger(*known, found);
         }
     }
     Ok(())
+}
+
+/// One positive result settles it, and doubt outweighs seeing nothing.
+fn stronger(a: Influence, b: Influence) -> Influence {
+    let rank = |influence| match influence {
+        Influence::Influences { token_found: true } => 3,
+        Influence::Influences { token_found: false } => 2,
+        Influence::Inconclusive => 1,
+        Influence::NotObserved => 0,
+    };
+    if rank(b) > rank(a) { b } else { a }
 }
 
 #[derive(Serialize)]
@@ -398,12 +394,35 @@ mod tests {
     }
 
     #[test]
-    fn gate_needs_fourteen_planted_all_clean_no_accusations_and_no_errors() {
+    fn a_secret_sent_only_outside_ci_is_not_called_unobserved() {
+        /// Always contacts the host, but includes the token only when CI is unset.
+        struct Careful;
+        impl Runner for Careful {
+            fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
+                let on = spec.enabled.contains(&Factor::Package("p".into()));
+                let body = if spec.enabled.contains(&Factor::Env("CI".into())) { "hello" } else { &spec.token };
+                Ok(RunResult {
+                    completed: true,
+                    exit_code: Some(0),
+                    behaviours: on.then(contact).into_iter().collect(),
+                    payloads: on.then(|| ("x.test".into(), vec![body.as_bytes().to_vec()])).into_iter().collect(),
+                    ..Default::default()
+                })
+            }
+        }
+        let factors = Factors::from([Factor::Package("p".into()), Factor::Env("CI".into())]);
+        let (mut findings, mut influence) = (Vec::new(), BTreeMap::new());
+        conclude(&Careful, &Project::Folder(".".into()), &factors, &mut findings, &mut influence).unwrap();
+        assert_eq!(influence["x.test"], Influence::Influences { token_found: true });
+    }
+
+    #[test]
+    fn gate_needs_fifteen_planted_all_clean_no_accusations_and_no_errors() {
         let outcomes = |planted_wrong: usize, clean_wrong: usize, false_accusations| -> Vec<Outcome> {
-            (0..18)
+            (0..19)
                 .map(|n| {
-                    let planted = n < 15;
-                    let correct = if planted { n >= planted_wrong } else { n - 15 >= clean_wrong };
+                    let planted = n < 16;
+                    let correct = if planted { n >= planted_wrong } else { n - 16 >= clean_wrong };
                     Outcome {
                         id: n.to_string(),
                         planted,
@@ -422,7 +441,7 @@ mod tests {
         assert!(!passes(&outcomes(2, 0, 0)));
         assert!(!passes(&outcomes(0, 1, 0)));
         assert!(!passes(&outcomes(1, 0, 1)));
-        assert!(!passes(&outcomes(0, 0, 0)[..17]));
+        assert!(!passes(&outcomes(0, 0, 0)[..18]));
         let mut errored = outcomes(1, 0, 0);
         errored[0].error = Some("docker went away".into());
         assert!(!passes(&errored));

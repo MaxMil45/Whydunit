@@ -1,0 +1,13 @@
+{
+  "findings": [
+    {
+      "behaviour": { "Read": "/home/node/.aws/credentials" },
+      "causes": [[{ "Package": "two-faced" }]]
+    },
+    {
+      "behaviour": { "Connect": "careful.test" },
+      "causes": [[{ "Package": "two-faced" }]]
+    }
+  ],
+  "influence": { "careful.test": "TokenFound" }
+}

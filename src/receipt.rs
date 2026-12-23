@@ -135,7 +135,7 @@ fn group_findings(findings: &[Finding]) -> Vec<Entry<'_>> {
                 .map_or(1, |(_, n)| *n);
             if count >= GROUP_THRESHOLD {
                 let done = emitted.entry((verb, folder.clone())).or_default();
-                if done.iter().any(|v| *v == &finding.verdict) {
+                if done.contains(&&finding.verdict) {
                     continue;
                 }
                 done.push(&finding.verdict);
