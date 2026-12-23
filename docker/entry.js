@@ -20,8 +20,8 @@ for (const location of config.disabled_packages) {
 }
 
 const syscalls = [
-  'open,openat,openat2,creat,truncate,link,linkat,symlink,symlinkat',
-  'unlink,unlinkat,rename,renameat,renameat2',
+  'open,openat,openat2,creat,truncate,link,linkat,symlink,symlinkat,mkdir,mkdirat,mknod,mknodat',
+  'rmdir,unlink,unlinkat,rename,renameat,renameat2',
   'chdir,fchdir,clone,clone3,fork,vfork,execve',
   'connect,sendto,sendmsg,sendmmsg',
 ].join(',');

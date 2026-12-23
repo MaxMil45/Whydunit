@@ -1,0 +1,30 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "partners.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "half-maker"
+          },
+          {
+            "Package": "left-sender"
+          }
+        ],
+        [
+          {
+            "Package": "half-maker"
+          },
+          {
+            "Package": "right-sender"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "partners.test": "NotObserved"
+  }
+}

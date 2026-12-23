@@ -42,8 +42,8 @@ Three features make this different from a trace viewer:
 1. **Fetch** packages with internet access and scripts disabled. No package code runs.
 2. **Run** in a disposable container with no internet. A fake internet answers every DNS name and records requests.
 3. **Observe** files, processes and connections with `strace`.
-4. **Subtract the noise floor**, meaning whatever happens with every factor turned off.
-5. **Search** by turning factors off and on until a minimal cause remains (delta debugging).
+4. **Set aside the noise floor**, meaning whatever happens with every factor turned off. Anything reportable in it is shown as inconclusive, never hidden.
+5. **Search** by turning factors off and on until a minimal cause remains (delta debugging). Then, for each member of that cause, remove only that member and search again if the behaviour is still there. This finds alternatives that share a member.
 6. **Confirm** using fresh runs that were not used in the search.
 7. **Report**, with every claim linked to its runs.
 
@@ -60,7 +60,7 @@ Tested with Docker 29.9.3 and `node:24-bookworm-slim` (npm 11.21.3):
 | Is direct internet access blocked? | Yes, `ENETUNREACH` |
 | Does Docker's default DNS file work here? | **No.** `/etc/resolv.conf` must be overridden with `nameserver 127.0.0.1` |
 
-Not yet checked: HTTPS interception, and tracing speed on large projects.
+HTTPS interception now works. Tracing is slow on very large installs; see the phase 1 results.
 
 ## 4. Rules for honest verdicts
 

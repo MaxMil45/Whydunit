@@ -1,0 +1,31 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "later.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "lingerer"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Read": "/home/node/.aws/credentials"
+      },
+      "causes": [
+        [
+          {
+            "Package": "lingerer"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "later.test": "TokenFound"
+  }
+}

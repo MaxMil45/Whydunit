@@ -1,9 +1,11 @@
 //! Shrinks a set of factors to the smallest one that still shows a behaviour.
 
 use crate::model::{Factor, Factors};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAX_ALTERNATIVES: usize = 8;
+/// Each set visited costs at least one experiment, and their number can double at every step.
+const MAX_VISITS: usize = 64;
 
 /// Runs an experiment and says whether it completed and showed the behaviour.
 pub type Oracle<'a> = dyn FnMut(&Factors) -> anyhow::Result<bool> + 'a;
@@ -47,9 +49,10 @@ pub fn minimise(start: &Factors, present: &mut Oracle) -> anyhow::Result<Factors
     Ok(current.into_iter().collect())
 }
 
-/// Finds a minimal cause, removes all of it, and repeats while the behaviour
-/// persists. Causes that share a factor with an earlier one can be missed.
-pub fn cause_sets(all: &Factors, present: &mut Oracle) -> anyhow::Result<Vec<Factors>> {
+/// Finds every minimal cause within each of the `starts`, by asking of each cause
+/// found: with any one member gone, does the behaviour still happen some other way?
+/// Returns `None` if there are too many to list, so that nobody is left out silently.
+pub fn cause_sets(starts: &[&Factors], present: &mut Oracle) -> anyhow::Result<Option<Vec<Factors>>> {
     let mut known = BTreeMap::new();
     let mut present = |set: &Factors| -> anyhow::Result<bool> {
         if let Some(&answer) = known.get(set) {
@@ -59,14 +62,35 @@ pub fn cause_sets(all: &Factors, present: &mut Oracle) -> anyhow::Result<Vec<Fac
         known.insert(set.clone(), answer);
         Ok(answer)
     };
-    let mut remaining = all.clone();
-    let mut causes = Vec::new();
-    while causes.len() < MAX_ALTERNATIVES && !remaining.is_empty() && present(&remaining)? {
-        let cause = minimise(&remaining, &mut present)?;
-        remaining.retain(|factor| !cause.contains(factor));
-        causes.push(cause);
+    let mut waiting: VecDeque<Factors> = starts.iter().map(|start| (*start).clone()).collect();
+    let mut visited = BTreeSet::new();
+    let mut causes: Vec<Factors> = Vec::new();
+    while let Some(set) = waiting.pop_front() {
+        if set.is_empty() || !visited.insert(set.clone()) {
+            continue;
+        }
+        if visited.len() > MAX_VISITS {
+            return Ok(None);
+        }
+        if !present(&set)? {
+            continue;
+        }
+        let cause = match causes.iter().find(|cause| cause.is_subset(&set)) {
+            Some(cause) => cause.clone(),
+            None if causes.len() == MAX_ALTERNATIVES => return Ok(None),
+            None => {
+                let cause = minimise(&set, &mut present)?;
+                causes.push(cause.clone());
+                cause
+            }
+        };
+        for member in &cause {
+            let mut rest = set.clone();
+            rest.remove(member);
+            waiting.push_back(rest);
+        }
     }
-    Ok(causes)
+    Ok(Some(causes))
 }
 
 #[cfg(test)]
@@ -82,28 +106,32 @@ mod tests {
         (0..40).map(p).collect()
     }
 
+    fn found(all: &Factors, present: &mut Oracle) -> anyhow::Result<Vec<Factors>> {
+        Ok(cause_sets(&[all], present)?.expect("few enough causes to list"))
+    }
+
     #[test]
     fn single() {
         let mut calls = 0;
-        let found = cause_sets(&packages(), &mut |set| {
+        let sets = found(&packages(), &mut |set| {
             calls += 1;
             Ok(set.contains(&p(17)))
         });
-        assert_eq!(found.unwrap(), [Factors::from([p(17)])]);
+        assert_eq!(sets.unwrap(), [Factors::from([p(17)])]);
         assert!(calls < 40, "{calls} experiments");
     }
 
     #[test]
     fn cooperating() {
-        let found = cause_sets(&packages(), &mut |set| Ok(set.contains(&p(3)) && set.contains(&p(31))));
-        assert_eq!(found.unwrap(), [Factors::from([p(3), p(31)])]);
+        let sets = found(&packages(), &mut |set| Ok(set.contains(&p(3)) && set.contains(&p(31))));
+        assert_eq!(sets.unwrap(), [Factors::from([p(3), p(31)])]);
     }
 
     #[test]
     fn redundant() {
-        let mut found = cause_sets(&packages(), &mut |set| Ok(set.contains(&p(5)) || set.contains(&p(6)))).unwrap();
-        found.sort();
-        assert_eq!(found, [Factors::from([p(5)]), Factors::from([p(6)])]);
+        let mut sets = found(&packages(), &mut |set| Ok(set.contains(&p(5)) || set.contains(&p(6)))).unwrap();
+        sets.sort();
+        assert_eq!(sets, [Factors::from([p(5)]), Factors::from([p(6)])]);
     }
 
     #[test]
@@ -111,19 +139,19 @@ mod tests {
         let ci = Factor::Env("CI".into());
         let mut all = packages();
         all.insert(ci.clone());
-        let found = cause_sets(&all, &mut |set| Ok(set.contains(&p(2)) && set.contains(&ci)));
-        assert_eq!(found.unwrap(), [Factors::from([p(2), ci.clone()])]);
+        let sets = found(&all, &mut |set| Ok(set.contains(&p(2)) && set.contains(&ci)));
+        assert_eq!(sets.unwrap(), [Factors::from([p(2), ci.clone()])]);
     }
 
     #[test]
     fn absent_behaviour_has_no_causes() {
-        assert!(cause_sets(&packages(), &mut |_| Ok(false)).unwrap().is_empty());
+        assert!(found(&packages(), &mut |_| Ok(false)).unwrap().is_empty());
     }
 
     #[test]
     fn same_experiment_is_not_repeated() {
         let mut seen = std::collections::BTreeSet::new();
-        cause_sets(&packages(), &mut |set| {
+        found(&packages(), &mut |set| {
             assert!(seen.insert(set.clone()), "repeated {set:?}");
             Ok(set.contains(&p(3)) && set.contains(&p(31)))
         })
@@ -131,8 +159,26 @@ mod tests {
     }
 
     #[test]
-    fn stops_after_eight_alternatives() {
-        assert_eq!(cause_sets(&packages(), &mut |set| Ok(!set.is_empty())).unwrap().len(), 8);
+    fn alternatives_that_share_a_member() {
+        let mut sets = found(&packages(), &mut |set| Ok(set.contains(&p(3)) && (set.contains(&p(9)) || set.contains(&p(31))))).unwrap();
+        sets.sort();
+        assert_eq!(sets, [Factors::from([p(3), p(31)]), Factors::from([p(3), p(9)])]);
+    }
+
+    #[test]
+    fn a_second_start_can_add_causes() {
+        let ci = Factor::Env("CI".into());
+        let packages = packages();
+        let all: Factors = packages.iter().cloned().chain([ci.clone()]).collect();
+        let mut present = |set: &Factors| Ok(set.contains(&p(1)) || (set.contains(&p(2)) && !set.contains(&ci)));
+        let mut sets = cause_sets(&[&all, &packages], &mut present).unwrap().unwrap();
+        sets.sort();
+        assert_eq!(sets, [Factors::from([p(1)]), Factors::from([p(2)])]);
+    }
+
+    #[test]
+    fn too_many_alternatives_are_not_cut_short_silently() {
+        assert_eq!(cause_sets(&[&packages()], &mut |set| Ok(!set.is_empty())).unwrap(), None);
     }
 
     #[test]

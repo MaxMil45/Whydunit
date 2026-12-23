@@ -119,10 +119,14 @@ impl Process<'_> {
             }
             "creat" => self.wrote(call.opened_path().or_else(|| self.resolve(arg(0)?))?),
             "truncate" => self.wrote(self.resolve(arg(0)?)?),
-            "link" | "symlink" => self.wrote(self.resolve(arg(1)?)?),
-            "linkat" => self.wrote(path_at(arg(2)?, arg(3)?)?),
+            "mkdir" | "mknod" => self.wrote(self.resolve(arg(0)?)?),
+            "mkdirat" | "mknodat" => self.wrote(path_at(arg(0)?, arg(1)?)?),
+            // A second name for a file gives access to it without ever opening the first.
+            "link" => self.linked(self.resolve(arg(0)?)?, self.resolve(arg(1)?)?),
+            "linkat" => self.linked(path_at(arg(0)?, arg(1)?)?, path_at(arg(2)?, arg(3)?)?),
+            "symlink" => self.wrote(self.resolve(arg(1)?)?),
             "symlinkat" => self.wrote(path_at(arg(1)?, arg(2)?)?),
-            "unlink" => self.deleted(self.resolve(arg(0)?)?),
+            "unlink" | "rmdir" => self.deleted(self.resolve(arg(0)?)?),
             "unlinkat" => self.deleted(path_at(arg(0)?, arg(1)?)?),
             "rename" => {
                 self.deleted(self.resolve(arg(0)?)?);
@@ -154,9 +158,15 @@ impl Process<'_> {
         if matches!(mode, "O_RDONLY" | "O_RDWR") {
             self.trace.behaviours.insert(Behaviour::Read(path.clone()));
         }
-        if matches!(mode, "O_WRONLY" | "O_RDWR") {
+        // A file can be emptied even when it is opened only for reading.
+        if matches!(mode, "O_WRONLY" | "O_RDWR") || flags.split('|').any(|flag| flag == "O_TRUNC") {
             self.wrote(path);
         }
+    }
+
+    fn linked(&mut self, from: String, to: String) {
+        self.trace.behaviours.insert(Behaviour::Read(from));
+        self.wrote(to);
     }
 
     fn wrote(&mut self, path: String) {
@@ -325,6 +335,32 @@ mod tests {
     }
 
     #[test]
+    fn folders_count_as_writes_and_deletes() {
+        check(r#"mkdir("/x", 0777) = 0"#, &[Write("/x".into())]);
+        check(r#"mkdir("/x", 0777) = -1 EEXIST (File exists)"#, &[]);
+        check(r#"mkdirat(3</home>, "x", 0777) = 0"#, &[Write("/home/x".into())]);
+        check(r#"mknodat(AT_FDCWD</work>, "/x", S_IFIFO|0666) = 0"#, &[Write("/x".into())]);
+        check(r#"rmdir("/x") = 0"#, &[Delete("/x".into())]);
+    }
+
+    #[test]
+    fn linking_to_a_file_counts_as_reading_it() {
+        check(r#"link("/secret", "/tmp/x") = 0"#, &[Read("/secret".into()), Write("/tmp/x".into())]);
+        check(
+            r#"linkat(AT_FDCWD</home>, "secret", AT_FDCWD</home>, "/tmp/x", 0) = 0"#,
+            &[Read("/home/secret".into()), Write("/tmp/x".into())],
+        );
+    }
+
+    #[test]
+    fn emptying_a_file_opened_for_reading_is_a_write() {
+        check(
+            r#"openat(AT_FDCWD</>, "/x", O_RDONLY|O_TRUNC) = 3</x>"#,
+            &[Read("/x".into()), Write("/x".into())],
+        );
+    }
+
+    #[test]
     fn creat_is_a_write() {
         check(r#"creat("/x", 0666) = 3</x>"#, &[Write("/x".into())]);
     }
@@ -425,8 +461,6 @@ mod tests {
         check(r#"truncate("/etc/x", 0) = 0"#, &[Write("/etc/x".into())]);
         check(r#"symlink("/etc/hosts", "/tmp/l") = 0"#, &[Write("/tmp/l".into())]);
         check(r#"symlinkat("/etc/hosts", AT_FDCWD</tmp>, "l") = 0"#, &[Write("/tmp/l".into())]);
-        check(r#"link("/etc/a", "/etc/b") = 0"#, &[Write("/etc/b".into())]);
-        check(r#"linkat(AT_FDCWD</etc>, "a", AT_FDCWD</etc>, "b", 0) = 0"#, &[Write("/etc/b".into())]);
     }
 
     #[test]

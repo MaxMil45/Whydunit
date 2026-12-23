@@ -56,6 +56,9 @@ fn write_receipt(
                     write_cause(text, label, cause, packages)?;
                     named.extend(cause.iter().filter_map(location));
                 }
+                for place in entry.rewritten {
+                    writeln!(text, "  Note      {} had its own files changed by its partner, so it may be innocent", name_of(place, packages))?;
+                }
                 if causes.len() == 1 {
                     writeln!(text, "  Evidence  present {REPEATS}/{REPEATS} runs with this alone, 0/{REPEATS} without it")?;
                 } else {
@@ -108,6 +111,7 @@ struct Entry<'a> {
     what: String,
     host: Option<&'a str>,
     verdict: &'a Verdict,
+    rewritten: &'a BTreeSet<String>,
     count: usize,
 }
 
@@ -144,6 +148,7 @@ fn group_findings(findings: &[Finding]) -> Vec<Entry<'_>> {
                     what: format!("{folder}/... ({count} files)"),
                     host: None,
                     verdict: &finding.verdict,
+                    rewritten: &finding.rewritten,
                     count,
                 });
                 continue;
@@ -156,7 +161,7 @@ fn group_findings(findings: &[Finding]) -> Vec<Entry<'_>> {
             Behaviour::Delete(path) => ("DELETES", path.as_str(), None),
             Behaviour::Exec(path) => ("RUNS", path.as_str(), None),
         };
-        entries.push(Entry { verb, what: what.to_owned(), host, verdict: &finding.verdict, count: 1 });
+        entries.push(Entry { verb, what: what.to_owned(), host, verdict: &finding.verdict, rewritten: &finding.rewritten, count: 1 });
     }
     entries
 }
@@ -194,7 +199,7 @@ fn write_cause(text: &mut String, label: &str, cause: &Factors, packages: &[Pack
     let names: Vec<String> = cause
         .iter()
         .filter_map(location)
-        .map(|place| packages.iter().find(|p| p.location == place).map_or_else(|| printable(place), describe))
+        .map(|place| name_of(place, packages))
         .collect();
     let conditions: Vec<String> = cause
         .iter()
@@ -213,6 +218,10 @@ fn write_cause(text: &mut String, label: &str, cause: &Factors, packages: &[Pack
         writeln!(text, "  Only when {}", conditions.join(" and "))?;
     }
     Ok(())
+}
+
+fn name_of(place: &str, packages: &[Package]) -> String {
+    packages.iter().find(|p| p.location == place).map_or_else(|| printable(place), describe)
 }
 
 fn location(factor: &Factor) -> Option<&str> {
@@ -256,7 +265,7 @@ mod tests {
     }
 
     fn finding(behaviour: Behaviour, verdict: Verdict) -> Finding {
-        Finding { behaviour, verdict }
+        Finding { behaviour, verdict, rewritten: BTreeSet::new() }
     }
 
     fn contact(verdict: Verdict) -> Finding {
@@ -299,6 +308,14 @@ This covers one tested setup: Linux, a fake internet and fake secrets. It does n
         let either = receipt(&[contact(proven(&[&["a"], &["b"]]))], None);
         assert!(either.contains("  Cause     a 1.2.3\n       or   b 1.2.3\n"), "{either}");
         assert!(either.contains("at least these causes"), "{either}");
+    }
+
+    #[test]
+    fn a_package_its_partner_changed_is_given_the_benefit_of_the_doubt() {
+        let mut finding = contact(proven(&[&["a", "b"]]));
+        finding.rewritten.insert("b".into());
+        let text = receipt(&[finding], None);
+        assert!(text.contains("  Note      b 1.2.3 had its own files changed by its partner, so it may be innocent\n"), "{text}");
     }
 
     #[test]

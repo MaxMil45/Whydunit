@@ -2,6 +2,8 @@
 
 **Other tools show what your software did. Whydunit proves what made it do it.**
 
+**[Watch the demo](https://maxmil45.github.io/Whydunit/)**: 40 packages narrow to the one that sent a secret away.
+
 Some npm packages run code on your computer when you install them. Whydunit reinstalls your
 project many times in sealed containers, switching packages on and off, until it can show which
 one causes each behaviour. It then swaps one fake secret for another to see whether what gets
@@ -25,7 +27,7 @@ made only in CI would miss it.
 You need [Docker](https://www.docker.com/) and [Rust](https://rustup.rs/).
 
 ```sh
-docker build -t whydunit-runner:1 docker
+docker build -t whydunit-runner:2 docker
 cargo run --release -- npm path/to/your/project
 ```
 
@@ -54,7 +56,9 @@ container. Your source code, `.env` and `.npmrc` are not.
 scores the answers. It covers packages that only act together, packages that each do the same
 thing, innocent bystanders, and installs that break when a package is removed.
 
-The [first attempt failed](docs/phase-0-results.md) with three false accusations. The
+The [first attempt failed](docs/phase-0-results.md) with three false accusations. Later,
+[six scenarios written to break it](docs/adversarial-round-1.md) found four more faults. All 25
+scenarios now get the right answer. The
 [results on real projects](docs/phase-1-results.md) are recorded too. The author wrote both the
 engine and the planted cases, so treat the scores as a regression test, not independent proof.
 

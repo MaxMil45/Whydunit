@@ -1,0 +1,25 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "meddler.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "meddler"
+          },
+          {
+            "Package": "neighbour"
+          }
+        ]
+      ],
+      "rewritten": [
+        "neighbour"
+      ]
+    }
+  ],
+  "influence": {
+    "meddler.test": "NotObserved"
+  }
+}

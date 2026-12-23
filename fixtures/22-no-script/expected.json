@@ -1,0 +1,19 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "native.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "native"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "native.test": "NotObserved"
+  }
+}

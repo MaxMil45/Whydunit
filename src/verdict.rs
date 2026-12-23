@@ -31,6 +31,8 @@ pub enum Verdict {
 pub struct Finding {
     pub behaviour: Behaviour,
     pub verdict: Verdict,
+    /// Packages in a cause whose own files were changed by the rest of that cause.
+    pub rewritten: BTreeSet<String>,
 }
 
 /// Runs every experiment, a few at a time, and returns results in order.
@@ -88,59 +90,74 @@ pub fn investigate(runner: &dyn Runner, project: &Project, all: &Factors, token:
         counts
     };
     let seen_all = count_seen(&baseline);
-    let seen_plain = plain.as_deref().map(count_seen).unwrap_or_default();
-    let behaviours: BTreeSet<Behaviour> = seen_all.keys().chain(seen_plain.keys()).cloned().collect();
+    let seen_plain = plain.as_deref().map(count_seen);
+    let behaviours: BTreeSet<&Behaviour> = seen_all.keys().chain(seen_plain.iter().flat_map(BTreeMap::keys)).collect();
+
+    // Nothing switchable explains these, so say that they happened and blame nobody.
+    let mut findings: Vec<Finding> = noise
+        .iter()
+        .filter(|behaviour| is_reportable(behaviour))
+        .map(|behaviour| Finding {
+            behaviour: behaviour.clone(),
+            verdict: Verdict::Inconclusive { reason: "it also happens with every package switched off".into() },
+            rewritten: BTreeSet::new(),
+        })
+        .collect();
 
     // One search run can answer for several behaviours, but never confirms any.
     let mut searched = BTreeMap::from([(all.clone(), baseline[0].clone())]);
     if let Some(runs) = &plain {
         searched.insert(packages.clone(), runs[0].clone());
     }
-    let mut findings = Vec::new();
     for behaviour in behaviours {
-        let n_all = seen_all.get(&behaviour).copied().unwrap_or(0);
-        let n_plain = seen_plain.get(&behaviour).copied().unwrap_or(0);
-        let verdict = if usize::from(n_all) == REPEATS {
-            let causes = cause_sets(all, &mut |set| {
-                if !searched.contains_key(set) {
-                    searched.insert(set.clone(), runner.run(&lab.spec(set))?);
-                }
-                let run = &searched[set];
-                Ok(run.completed && run.behaviours.contains(&behaviour))
-            })?;
-            lab.confirm(&behaviour, all, causes, exit_code)?
-        } else if n_all == 0 && usize::from(n_plain) == REPEATS {
-            let pkg_causes = cause_sets(&packages, &mut |set| {
-                if !searched.contains_key(set) {
-                    searched.insert(set.clone(), runner.run(&lab.spec(set))?);
-                }
-                let run = &searched[set];
-                Ok(run.completed && run.behaviours.contains(&behaviour))
-            })?;
-            let mut causes = Vec::with_capacity(pkg_causes.len());
-            for mut cause in pkg_causes {
-                for env in &envs {
-                    let mut with_env = cause.clone();
-                    with_env.insert(Factor::Env(env.clone()));
-                    if !searched.contains_key(&with_env) {
-                        searched.insert(with_env.clone(), runner.run(&lab.spec(&with_env))?);
-                    }
-                    let run = &searched[&with_env];
-                    if run.completed && !run.behaviours.contains(&behaviour) {
-                        cause.insert(Factor::EnvUnset(env.clone()));
-                    }
-                }
-                causes.push(cause);
+        let count = |seen: &BTreeMap<Behaviour, u8>| seen.get(behaviour).copied().unwrap_or(0);
+        let (n_all, n_plain) = (count(&seen_all), seen_plain.as_ref().map(count));
+        let counts = [Some(n_all), n_plain];
+        let always = |n: u8| usize::from(n) == REPEATS;
+        let finding = |verdict| Finding { behaviour: behaviour.clone(), verdict, rewritten: BTreeSet::new() };
+        if !counts.into_iter().flatten().any(always) {
+            findings.push(finding(Verdict::Intermittent { seen: n_all.max(n_plain.unwrap_or(0)) }));
+            continue;
+        }
+        if counts.into_iter().flatten().any(|n| n != 0 && !always(n)) {
+            let (n_plain, envs) = (n_plain.unwrap_or(0), envs.join(", "));
+            findings.push(finding(Verdict::Inconclusive {
+                reason: format!("it was seen in {n_all}/{REPEATS} runs with {envs} set, and {n_plain}/{REPEATS} without"),
+            }));
+            continue;
+        }
+
+        let mut present = |set: &Factors| {
+            if !searched.contains_key(set) {
+                searched.insert(set.clone(), runner.run(&lab.spec(set))?);
             }
-            lab.confirm(&behaviour, &packages, causes, exit_code)?
-        } else if usize::from(n_plain) == REPEATS {
-            Verdict::Inconclusive {
-                reason: format!("with {} set, it was seen in {n_all}/{REPEATS} runs", envs.join(", ")),
-            }
-        } else {
-            Verdict::Intermittent { seen: n_all.max(n_plain) }
+            let run = &searched[set];
+            Ok(run.completed && run.behaviours.contains(behaviour))
         };
-        findings.push(Finding { behaviour, verdict });
+        // One package can hide behind another that does the same thing, so search
+        // every environment in which the behaviour was seen.
+        let mut starts = Vec::new();
+        if always(n_all) {
+            starts.push(all);
+        }
+        if n_plain.is_some_and(always) {
+            starts.push(&packages);
+        }
+        let Some(mut causes) = cause_sets(&starts, &mut present)? else {
+            findings.push(finding(Verdict::Inconclusive { reason: "there are too many separate causes to list them all".into() }));
+            continue;
+        };
+        for cause in &mut causes {
+            for env in &envs {
+                let mut with_env = cause.clone();
+                if with_env.insert(Factor::Env(env.clone())) && !present(&with_env)? {
+                    cause.insert(Factor::EnvUnset(env.clone()));
+                }
+            }
+        }
+        let verdict = lab.confirm(behaviour, &starts, causes, exit_code)?;
+        let rewritten = lab.rewritten(&verdict);
+        findings.push(Finding { behaviour: behaviour.clone(), verdict, rewritten });
     }
     Ok(findings)
 }
@@ -187,37 +204,56 @@ impl Lab<'_> {
     fn confirm(
         &mut self,
         behaviour: &Behaviour,
-        base: &Factors,
+        starts: &[&Factors],
         causes: Vec<Factors>,
         exit_code: Option<i32>,
     ) -> anyhow::Result<Verdict> {
-        let mut without_any = base.clone();
         for cause in &causes {
-            without_any.retain(|factor| !cause.contains(factor));
             let active = run_enabled(cause);
             if let Some(reason) = self.expect(behaviour, &active, true, exit_code)? {
                 return Ok(Verdict::Inconclusive { reason });
             }
             for member in cause {
-                let mut rest = active.clone();
-                match member {
-                    Factor::Package(_) | Factor::Env(_) => {
-                        rest.remove(member);
-                    }
-                    // Removing an "unset" condition means setting that variable on.
-                    Factor::EnvUnset(name) => {
-                        rest.insert(Factor::Env(name.clone()));
-                    }
-                }
-                if let Some(reason) = self.expect(behaviour, &rest, false, exit_code)? {
+                if let Some(reason) = self.expect(behaviour, &without(cause, member), false, exit_code)? {
                     return Ok(Verdict::Inconclusive { reason });
                 }
             }
         }
-        if let Some(reason) = self.expect(behaviour, &without_any, false, exit_code)? {
-            return Ok(Verdict::Inconclusive { reason });
+        for start in starts {
+            let mut without_any = (*start).clone();
+            without_any.retain(|factor| !causes.iter().any(|cause| cause.contains(factor)));
+            if let Some(reason) = self.expect(behaviour, &without_any, false, exit_code)? {
+                return Ok(Verdict::Inconclusive { reason });
+            }
         }
         Ok(Verdict::Proven { causes })
+    }
+
+    /// Finds cause members that only did what another member's changes told them to.
+    fn rewritten(&self, verdict: &Verdict) -> BTreeSet<String> {
+        let Verdict::Proven { causes } = verdict else { return BTreeSet::new() };
+        let mut found = BTreeSet::new();
+        for cause in causes {
+            for member in cause {
+                let Factor::Package(location) = member else { continue };
+                let folder = format!("/work/node_modules/{location}/");
+                // With its own scripts off, any change to its files came from elsewhere.
+                let changed = self.confirmations.get(&without(cause, member)).is_some_and(|runs| {
+                    runs.iter().all(|run| {
+                        run.behaviours.iter().any(|behaviour| match behaviour {
+                            Behaviour::Write(path) | Behaviour::Delete(path) => {
+                                path.strip_prefix(&folder).is_some_and(|rest| !rest.starts_with("node_modules/"))
+                            }
+                            _ => false,
+                        })
+                    })
+                });
+                if changed {
+                    found.insert(location.clone());
+                }
+            }
+        }
+        found
     }
 
     /// Returns why the prediction failed, or `None` if all five fresh runs agreed.
@@ -243,6 +279,21 @@ impl Lab<'_> {
         Ok((seen != expected)
             .then(|| format!("with {set}, it was seen in {seen}/{REPEATS} runs, not {expected}/{REPEATS}")))
     }
+}
+
+/// What to switch on to test a cause with one member missing.
+fn without(cause: &Factors, member: &Factor) -> Factors {
+    let mut rest = run_enabled(cause);
+    match member {
+        Factor::Package(_) | Factor::Env(_) => {
+            rest.remove(member);
+        }
+        // Removing an "unset" condition means setting that variable.
+        Factor::EnvUnset(name) => {
+            rest.insert(Factor::Env(name.clone()));
+        }
+    }
+    rest
 }
 
 fn run_enabled(cause: &Factors) -> Factors {
@@ -333,10 +384,46 @@ mod tests {
     }
 
     #[test]
-    fn noise_floor_is_subtracted() {
-        assert!(check(|_, _| done(0, true)).unwrap().is_empty());
-        // Even when the noise shows up in only one of the quiet runs.
-        assert!(check(|on, nth| done(0, !on.is_empty() || nth == 2)).unwrap().is_empty());
+    fn behaviour_nothing_explains_is_shown_and_blames_nobody() {
+        for quiet_runs_showing_it in [5, 1] {
+            let verdict = verdict(|on, nth| done(0, !on.is_empty() || nth < quiet_runs_showing_it));
+            let reason = "it also happens with every package switched off".into();
+            assert_eq!(verdict, Verdict::Inconclusive { reason });
+        }
+    }
+
+    #[test]
+    fn proves_causes_that_share_a_member() {
+        let Verdict::Proven { mut causes } =
+            verdict(|on, _| done(0, on.contains(&p(1)) && (on.contains(&p(2)) || on.contains(&p(5)))))
+        else {
+            panic!("not proven");
+        };
+        causes.sort();
+        assert_eq!(causes, [Factors::from([p(1), p(2)]), Factors::from([p(1), p(5)])]);
+    }
+
+    #[test]
+    fn too_many_causes_name_nobody() {
+        let all = (0..12).map(p).collect();
+        let runner = FakeRunner { script: |on: &Factors, _| done(0, !on.is_empty()), counts: Mutex::default() };
+        let findings = investigate(&runner, &Project::Folder(".".into()), &all, "T").unwrap();
+        assert!(matches!(findings[0].verdict, Verdict::Inconclusive { .. }), "{findings:?}");
+    }
+
+    #[test]
+    fn a_package_changed_by_its_partner_is_marked() {
+        let run = |on: &Factors, _| {
+            let mut result = done(0, on.contains(&p(1)) && on.contains(&p(2)));
+            if on.contains(&p(1)) {
+                result.behaviours.insert(Behaviour::Write("/work/node_modules/p2/install.js".into()));
+            }
+            if on.contains(&p(2)) {
+                result.behaviours.insert(Behaviour::Write("/work/node_modules/p1/node_modules/x/own.js".into()));
+            }
+            result
+        };
+        assert_eq!(check(run).unwrap()[0].rewritten, BTreeSet::from(["p2".to_owned()]));
     }
 
     #[test]
@@ -425,6 +512,39 @@ mod tests {
         .unwrap();
         assert_eq!(always.len(), 1);
         assert_eq!(always[0].verdict, Verdict::Proven { causes: vec![Factors::from([p(1)])] });
+    }
+
+    fn with_ci(script: impl Fn(&Factors, bool, usize) -> bool + Sync) -> Verdict {
+        let ci = Factor::Env("CI".into());
+        let all = (0..6).map(p).chain([ci.clone()]).collect();
+        let script = |on: &Factors, nth| done(0, script(on, on.contains(&ci), nth));
+        let runner = FakeRunner { script, counts: Mutex::default() };
+        investigate(&runner, &Project::Folder(".".into()), &all, "T").unwrap().remove(0).verdict
+    }
+
+    #[test]
+    fn a_cause_hidden_behind_another_outside_ci_is_found() {
+        let Verdict::Proven { mut causes } = with_ci(|on, ci, _| on.contains(&p(1)) || (on.contains(&p(4)) && !ci)) else {
+            panic!("not proven");
+        };
+        causes.sort();
+        assert_eq!(causes, [Factors::from([p(1)]), Factors::from([p(4), Factor::EnvUnset("CI".into())])]);
+    }
+
+    #[test]
+    fn different_causes_in_and_out_of_ci_keep_their_conditions() {
+        let Verdict::Proven { mut causes } = with_ci(|on, ci, _| on.contains(&p(if ci { 1 } else { 4 }))) else {
+            panic!("not proven");
+        };
+        causes.sort();
+        let expected = [Factors::from([p(1), Factor::Env("CI".into())]), Factors::from([p(4), Factor::EnvUnset("CI".into())])];
+        assert_eq!(causes, expected);
+    }
+
+    #[test]
+    fn unreliable_outside_ci_names_no_cause() {
+        let verdict = with_ci(|on, ci, nth| on.contains(&p(1)) && (ci || nth < 3));
+        assert!(matches!(verdict, Verdict::Inconclusive { .. }), "{verdict:?}");
     }
 
     #[test]

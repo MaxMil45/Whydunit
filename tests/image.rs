@@ -2,7 +2,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{fs, path::Path, process::Command, thread::sleep, time::Duration};
 
-const IMAGE: &str = "whydunit-runner:1";
+const IMAGE: &str = "whydunit-runner:2";
 
 fn docker(args: &[&str]) -> (bool, String) {
     let out = Command::new("docker").args(args).output().expect("docker starts");

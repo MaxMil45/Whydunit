@@ -32,6 +32,8 @@ pub struct ExpectedFinding {
     pub behaviour: Behaviour,
     /// Empty when the honest answer is that no cause can be shown.
     pub causes: Vec<Factors>,
+    #[serde(default)]
+    pub rewritten: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -61,7 +63,9 @@ impl ExpectedInfluence {
 pub fn score(expected: &Expected, findings: &[Finding], influence: &BTreeMap<String, Influence>) -> Score {
     let answers: BTreeMap<&Behaviour, BTreeSet<&Factors>> =
         expected.findings.iter().map(|f| (&f.behaviour, f.causes.iter().collect())).collect();
-    let mut all_match = findings.len() == answers.len();
+    let rewritten = |b: &Behaviour| expected.findings.iter().find(|f| f.behaviour == *b).map(|f| &f.rewritten);
+    let mut all_match = findings.len() == answers.len()
+        && findings.iter().all(|f| rewritten(&f.behaviour).is_some_and(|names| *names == f.rewritten));
     let mut false_accusations = 0;
     for finding in findings {
         let answer = answers.get(&finding.behaviour);
@@ -80,7 +84,7 @@ pub fn score(expected: &Expected, findings: &[Finding], influence: &BTreeMap<Str
     Score { correct: all_match && influence_matches, false_accusations }
 }
 
-/// Every package in the project that has an install script.
+/// Every package in the project that runs code when installed.
 pub fn scripted_packages(tree: &Path) -> anyhow::Result<Factors> {
     let mut found = Factors::new();
     scan(&tree.join("node_modules"), "", &mut found)?;
@@ -107,7 +111,9 @@ fn scan(modules: &Path, prefix: &str, found: &mut Factors) -> anyhow::Result<()>
                 .with_context(|| format!("unreadable {}", manifest.display()))?;
             let runs_on_install =
                 ["preinstall", "install", "postinstall"].iter().any(|name| package["scripts"][name].is_string());
-            if runs_on_install {
+            // npm builds any package with a binding.gyp, which can run commands too.
+            let builds = package["gypfile"] != false && folder.join("binding.gyp").is_file();
+            if runs_on_install || builds {
                 found.insert(Factor::Package(location.clone()));
             }
         }
@@ -129,16 +135,19 @@ pub struct Outcome {
     pub seconds: f64,
 }
 
-/// At least 15 of 16 planted answers, all 3 clean ones, nobody wrongly accused,
-/// and every investigation finished.
+const PLANTED: usize = 22;
+const CLEAN: usize = 3;
+
+/// Every clean answer and all but one planted answer must be right, nobody wrongly
+/// accused, and every investigation finished.
 pub fn passes(outcomes: &[Outcome]) -> bool {
     let count = |planted: bool, correct: bool| {
         outcomes.iter().filter(|o| o.planted == planted && (o.score.correct || !correct)).count()
     };
-    count(true, false) == 16
-        && count(false, false) == 3
-        && count(true, true) >= 15
-        && count(false, true) == 3
+    count(true, false) == PLANTED
+        && count(false, false) == CLEAN
+        && count(true, true) + 1 >= PLANTED
+        && count(false, true) == CLEAN
         && outcomes.iter().all(|o| o.score.false_accusations == 0 && o.error.is_none())
 }
 
@@ -243,7 +252,7 @@ mod tests {
     }
 
     fn proven(causes: &[&[&str]]) -> Vec<Finding> {
-        vec![Finding { behaviour: contact(), verdict: Verdict::Proven { causes: causes.iter().map(|c| set(c)).collect() } }]
+        vec![Finding { behaviour: contact(), verdict: Verdict::Proven { causes: causes.iter().map(|c| set(c)).collect() }, rewritten: BTreeSet::new() }]
     }
 
     fn scored(findings: &[Finding]) -> Score {
@@ -277,13 +286,14 @@ mod tests {
         findings.push(Finding {
             behaviour: Behaviour::Connect("other.test".into()),
             verdict: Verdict::Proven { causes: vec![set(&["a", "b"])] },
+            rewritten: BTreeSet::new(),
         });
         assert_eq!(scored(&findings), Score { correct: false, false_accusations: 2 });
     }
 
     #[test]
     fn inconclusive_is_wrong_but_accuses_nobody() {
-        let findings = [Finding { behaviour: contact(), verdict: Verdict::Inconclusive { reason: "x".into() } }];
+        let findings = [Finding { behaviour: contact(), verdict: Verdict::Inconclusive { reason: "x".into() }, rewritten: BTreeSet::new() }];
         assert_eq!(scored(&findings), Score { correct: false, false_accusations: 0 });
         assert_eq!(scored(&[]), Score { correct: false, false_accusations: 0 });
     }
@@ -291,10 +301,10 @@ mod tests {
     #[test]
     fn some_answers_are_that_no_cause_can_be_shown() {
         let expected = Expected {
-            findings: vec![ExpectedFinding { behaviour: contact(), causes: vec![] }],
+            findings: vec![ExpectedFinding { behaviour: contact(), causes: vec![], rewritten: BTreeSet::new() }],
             ..Default::default()
         };
-        let unsure = [Finding { behaviour: contact(), verdict: Verdict::Inconclusive { reason: "x".into() } }];
+        let unsure = [Finding { behaviour: contact(), verdict: Verdict::Inconclusive { reason: "x".into() }, rewritten: BTreeSet::new() }];
         assert!(score(&expected, &unsure, &BTreeMap::new()).correct);
         assert_eq!(score(&expected, &proven(&[&["a"]]), &BTreeMap::new()), Score { correct: false, false_accusations: 1 });
     }
@@ -352,12 +362,19 @@ mod tests {
             fs::create_dir_all(&package).unwrap();
             fs::write(package.join("package.json"), format!(r#"{{"name":"{}","scripts":{scripts}}}"#, path.rsplit("node_modules/").next().unwrap())).unwrap();
         }
+        let native = folder.path().join("node_modules/native");
+        let opted_out = folder.path().join("node_modules/opted-out");
+        for (package, manifest) in [(&native, "{}"), (&opted_out, r#"{"gypfile":false}"#)] {
+            fs::create_dir_all(package).unwrap();
+            fs::write(package.join("package.json"), manifest).unwrap();
+            fs::write(package.join("binding.gyp"), "{}").unwrap();
+        }
         let liar = folder.path().join("node_modules/liar");
         fs::create_dir_all(&liar).unwrap();
         fs::write(liar.join("package.json"), r#"{"name":"a","scripts":{"install":"x"}}"#).unwrap();
         assert_eq!(
             scripted_packages(folder.path()).unwrap(),
-            set(&["a", "a/node_modules/deep", "@scope/b", "liar"]),
+            set(&["a", "a/node_modules/deep", "@scope/b", "liar", "native"]),
         );
     }
 
@@ -388,6 +405,7 @@ mod tests {
             [Finding {
                 behaviour: contact(),
                 verdict: Verdict::Proven { causes: vec![Factors::from([Factor::Package("p".into()), Factor::EnvUnset("CI".into())])] },
+                rewritten: BTreeSet::new(),
             }]
         );
         assert_eq!(influence, BTreeMap::from([("x.test".into(), Influence::Influences { token_found: true })]));
@@ -417,12 +435,12 @@ mod tests {
     }
 
     #[test]
-    fn gate_needs_fifteen_planted_all_clean_no_accusations_and_no_errors() {
+    fn gate_allows_one_planted_miss_and_nothing_else() {
         let outcomes = |planted_wrong: usize, clean_wrong: usize, false_accusations| -> Vec<Outcome> {
-            (0..19)
+            (0..PLANTED + CLEAN)
                 .map(|n| {
-                    let planted = n < 16;
-                    let correct = if planted { n >= planted_wrong } else { n - 16 >= clean_wrong };
+                    let planted = n < PLANTED;
+                    let correct = if planted { n >= planted_wrong } else { n - PLANTED >= clean_wrong };
                     Outcome {
                         id: n.to_string(),
                         planted,
@@ -441,7 +459,7 @@ mod tests {
         assert!(!passes(&outcomes(2, 0, 0)));
         assert!(!passes(&outcomes(0, 1, 0)));
         assert!(!passes(&outcomes(1, 0, 1)));
-        assert!(!passes(&outcomes(0, 0, 0)[..18]));
+        assert!(!passes(&outcomes(0, 0, 0)[1..]));
         let mut errored = outcomes(1, 0, 0);
         errored[0].error = Some("docker went away".into());
         assert!(!passes(&errored));

@@ -22,7 +22,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-pub const IMAGE: &str = "whydunit-runner:1";
+pub const IMAGE: &str = "whydunit-runner:2";
 const SINK_START_LIMIT: Duration = Duration::from_secs(30);
 const DOWNLOADS: &str = "downloads";
 const FETCH_LIMIT: Duration = Duration::from_secs(600);

@@ -1,0 +1,27 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "stats.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "steady"
+          }
+        ],
+        [
+          {
+            "Package": "outsider"
+          },
+          {
+            "EnvUnset": "CI"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "stats.test": "NotObserved"
+  }
+}
