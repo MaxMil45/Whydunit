@@ -2,6 +2,9 @@
 name = "whydunit"
 version = "0.1.0"
 edition = "2024"
+description = "Proves which package caused what an npm install did"
+license = "MIT"
+repository = "https://github.com/MaxMil45/Whydunit"
 
 [dependencies]
 anyhow = "1.0.105"

@@ -74,3 +74,7 @@ The ideas are not new. Delta debugging is decades old, and
 [LDX](https://www.cs.purdue.edu/homes/dxu/pubs/ASPLOS16.pdf) (2016) inferred causes by changing an
 input and comparing executions. Whydunit applies them to package installs. The
 [design document](docs/design.md) explains the choices.
+
+## Licence
+
+[MIT](LICENSE)
