@@ -1,5 +1,12 @@
 const $ = (id) => document.getElementById(id);
-const recording = await (await fetch('recording.json')).json();
+const recording = await fetch('recording.json')
+  .then((response) => (response.ok ? response.json() : Promise.reject(new Error(`status ${response.status}`))))
+  .catch((error) => {
+    $('stage').textContent = 'The recording could not be loaded. This page must be opened from a web server, not as a file.';
+    document.querySelector('.controls').hidden = true;
+    document.querySelector('.key').hidden = true;
+    throw error;
+  });
 const { steps, packages } = recording;
 const last = steps.length; // one stop past the final step shows the answer
 const confirmed = steps.find((step) => step.stage === 'confirm' && step.seen === step.runs);
@@ -14,9 +21,11 @@ $('note').textContent =
 
 const tiles = packages.map((name) => {
   const tile = document.createElement('li');
-  tile.textContent = name.split('/').pop();
+  const state = document.createElement('span');
+  state.className = 'state';
+  tile.append(name.split('/').pop(), state);
   $('packages').append(tile);
-  return tile;
+  return { tile, state };
 });
 
 for (const { token, sent } of recording.secrets) {
@@ -52,14 +61,14 @@ function show(next) {
   at = Math.max(0, Math.min(last, next));
   const done = at === last;
   const step = done ? confirmed : steps[at];
-  tiles.forEach((tile, n) => {
+  tiles.forEach(({ tile, state }, n) => {
     const on = step.on.includes(n);
     tile.className = done && on ? 'cause' : on ? 'on' : '';
-    tile.setAttribute('aria-label', `${tile.textContent}, ${on ? (done ? 'the cause' : 'on') : 'off'}`);
+    state.textContent = on ? (done ? ' cause' : ' on') : ' off';
   });
   $('stage').textContent = done ? `Proven after ${recording.experiments} experiments, including the secret test.` : describe(step);
   $('result').textContent = done
-    ? `${step.on.map((n) => packages[n]).join(' and ')} did it: ${step.runs}/${step.runs} runs with it alone, ${without.seen}/${without.runs} without it.`
+    ? `${step.on.map((n) => packages[n]).join(' and ')} did it: ${step.runs}/${step.runs} runs with it alone, ${without.seen}/${without.runs} without it. The fake secret was inside what it sent.`
     : step.runs === 1
       ? step.seen ? 'The call still happens.' : 'The call stops.'
       : `The call happens in ${step.seen} of ${step.runs} runs.`;

@@ -10,6 +10,7 @@
   }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body { margin: 0; background: var(--paper); color: var(--ink); font: 17px/1.5 system-ui, sans-serif; }
 header, main { max-width: 60rem; margin: 0 auto; padding: 1rem; }
 header { display: flex; justify-content: space-between; align-items: baseline; }
@@ -32,10 +33,14 @@ button:disabled { opacity: .45; cursor: default; }
 .key { display: flex; gap: .4rem; margin: 0 0 .6rem; font-size: .85rem; }
 .key span { padding: .1rem .6rem; border: 1px solid var(--line); border-radius: 6px; color: var(--soft); }
 .key .on { background: var(--on); border-color: var(--on); color: var(--on-ink); }
+.key .cause { background: var(--alarm); border-color: var(--alarm); color: var(--alarm-ink); font-weight: 700; }
 #packages { list-style: none; margin: 0; padding: 0; display: grid; gap: .4rem; grid-template-columns: repeat(auto-fill, minmax(6.4rem, 1fr)); }
-#packages li { padding: .5rem .6rem; border: 1px solid var(--line); border-radius: 6px; color: var(--soft); font-size: .92rem; transition: background-color .2s, color .2s; }
+#packages li { padding: .5rem .6rem; border: 1px solid var(--line); border-radius: 6px; color: var(--soft); font-size: .92rem; position: relative; transition: background-color .2s, color .2s; }
 #packages li.on { background: var(--on); border-color: var(--on); color: var(--on-ink); }
 #packages li.cause { background: var(--alarm); border-color: var(--alarm); color: var(--alarm-ink); font-weight: 700; }
+/* The state is read aloud, and shown on the cause so that colour is not the only sign. */
+.state { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+#packages li.cause .state { position: static; width: auto; height: auto; clip-path: none; font-weight: 400; }
 #secret { margin-top: 2rem; padding-top: 1rem; border-top: 1px solid var(--line); }
 #swaps { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); }
 dl { margin: 0; }
