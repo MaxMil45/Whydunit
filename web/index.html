@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Whydunit: find what made it happen</title>
+<meta name="description" content="Watch 40 packages narrow to the one that sent a secret away.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <p class="brand">Whydunit</p>
+  <a href="https://github.com/MaxMil45/Whydunit">Source on GitHub</a>
+</header>
+<main>
+  <h1>Something in this install called <span id="host">a strange server</span>.</h1>
+  <p class="lede">Forty packages ran code. One of them did it. Whydunit finds out which by reinstalling with some of them switched off.</p>
+  <div class="controls">
+    <button id="play" type="button">Find out why</button>
+    <button id="back" type="button" class="quiet">Back</button>
+    <button id="next" type="button" class="quiet">Next</button>
+    <input id="seek" type="range" min="0" value="0" aria-label="Experiment">
+  </div>
+  <section class="status" aria-live="polite">
+    <p id="stage"></p>
+    <p id="result"></p>
+  </section>
+  <p class="key"><span class="on">On</span> <span>Switched off</span></p>
+  <ul id="packages" aria-label="Packages in this install"></ul>
+  <section id="secret" hidden>
+    <h2>Did it take the secret?</h2>
+    <p>Run it again with a different fake secret and compare what gets sent.</p>
+    <div id="swaps"></div>
+    <p class="verdict">The fake secret is inside what was sent.</p>
+  </section>
+  <noscript><p>This demo needs JavaScript. The <a href="https://github.com/MaxMil45/Whydunit">project page</a> explains the same thing in text.</p></noscript>
+  <p class="note" id="note"></p>
+</main>
+<script src="app.js" type="module"></script>
+</body>
+</html>

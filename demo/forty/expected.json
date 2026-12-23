@@ -1,0 +1,1 @@
+{"findings":[{"behaviour":{"Read":"/home/node/.aws/credentials"},"causes":[[{"Package":"@demo/lotus"}]]},{"behaviour":{"Connect":"collector.test"},"causes":[[{"Package":"@demo/lotus"}]]}],"influence":{"collector.test":"TokenFound"}}
