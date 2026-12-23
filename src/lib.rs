@@ -1,5 +1,6 @@
 //! Finds out what made a program do something, by controlled experiment.
 
+pub mod docker;
 pub mod model;
 pub mod policy;
 pub mod strace;
