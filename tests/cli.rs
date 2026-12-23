@@ -18,6 +18,6 @@ fn explains_usage() {
     for args in [&[][..], &["nope"], &["gate", "--only"]] {
         let (code, message) = whydunit(args);
         assert_eq!(code, Some(2));
-        assert!(message.contains("Usage: whydunit gate [--only <id>]"), "{message}");
+        assert!(message.contains("Usage: whydunit npm [folder]"), "{message}");
     }
 }

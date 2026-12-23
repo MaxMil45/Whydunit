@@ -1,7 +1,7 @@
 //! Turns repeated experiments into verdicts that say only what was shown.
 
 use crate::{
-    model::{Behaviour, Factor, Factors, RunResult, RunSpec, Runner},
+    model::{Behaviour, Factor, Factors, Project, RunResult, RunSpec, Runner},
     policy::is_reportable,
     search::cause_sets,
 };
@@ -9,7 +9,6 @@ use anyhow::bail;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
     sync::{
         OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -53,8 +52,8 @@ pub fn run_all(runner: &dyn Runner, specs: &[RunSpec]) -> anyhow::Result<Vec<Run
     results.into_iter().map(|slot| slot.into_inner().expect("every experiment ran")).collect()
 }
 
-pub fn investigate(runner: &dyn Runner, tree: &Path, all: &Factors, token: &str) -> anyhow::Result<Vec<Finding>> {
-    let mut lab = Lab { runner, tree, all, token, confirmations: BTreeMap::new() };
+pub fn investigate(runner: &dyn Runner, project: &Project, all: &Factors, token: &str) -> anyhow::Result<Vec<Finding>> {
+    let mut lab = Lab { runner, project, all, token, confirmations: BTreeMap::new() };
 
     let baseline = lab.repeat(all)?;
     let exit_code = baseline[0].exit_code;
@@ -62,7 +61,13 @@ pub fn investigate(runner: &dyn Runner, tree: &Path, all: &Factors, token: &str)
         bail!("this project has no stable baseline: identical runs finished differently");
     }
     if exit_code != Some(0) {
-        bail!("this project fails before anything is changed, so a missing behaviour would prove nothing");
+        let seen: BTreeSet<_> =
+            baseline.iter().flat_map(|run| &run.behaviours).filter(|b| is_reportable(b)).map(|b| format!("{b:?}")).collect();
+        let seen = if seen.is_empty() { "nothing reportable".into() } else { seen.into_iter().collect::<Vec<_>>().join(", ") };
+        bail!(
+            "this project fails before anything is changed, so a missing behaviour would prove nothing. \
+             A script may need a real download, which the fake internet cannot supply. Seen, but not explained: {seen}"
+        );
     }
     let quiet = lab.repeat(&Factors::new())?;
     if quiet.iter().any(|run| !run.completed) {
@@ -100,7 +105,7 @@ pub fn investigate(runner: &dyn Runner, tree: &Path, all: &Factors, token: &str)
 
 struct Lab<'a> {
     runner: &'a dyn Runner,
-    tree: &'a Path,
+    project: &'a Project,
     all: &'a Factors,
     token: &'a str,
     confirmations: BTreeMap<Factors, Vec<RunResult>>,
@@ -109,7 +114,7 @@ struct Lab<'a> {
 impl Lab<'_> {
     fn spec(&self, enabled: &Factors) -> RunSpec {
         RunSpec {
-            tree: self.tree.to_owned(),
+            project: self.project.clone(),
             all: self.all.clone(),
             enabled: enabled.clone(),
             token: self.token.to_owned(),
@@ -221,7 +226,7 @@ mod tests {
 
     fn check(script: impl Fn(&Factors, usize) -> RunResult + Sync) -> anyhow::Result<Vec<Finding>> {
         let all = (0..8).map(p).collect();
-        investigate(&FakeRunner { script, counts: Mutex::default() }, Path::new("."), &all, "T")
+        investigate(&FakeRunner { script, counts: Mutex::default() }, &Project::Folder(".".into()), &all, "T")
     }
 
     fn verdict(script: impl Fn(&Factors, usize) -> RunResult + Sync) -> Verdict {
@@ -323,7 +328,7 @@ mod tests {
             }
         }
         let specs: Vec<_> = (0..10)
-            .map(|n| RunSpec { tree: ".".into(), all: Factors::new(), enabled: Factors::new(), token: n.to_string() })
+            .map(|n| RunSpec { project: Project::Folder(".".into()), all: Factors::new(), enabled: Factors::new(), token: n.to_string() })
             .collect();
         let busy = Busy(AtomicUsize::new(0), AtomicUsize::new(0));
         let codes: Vec<_> = run_all(&busy, &specs).unwrap().iter().map(|r| r.exit_code.unwrap()).collect();

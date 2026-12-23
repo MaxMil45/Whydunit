@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, fs, path::Path, process::Command, sync::Mutex, 
 use tempfile::TempDir;
 use whydunit::{
     docker::{DockerRunner, DockerUnavailable},
-    model::{Behaviour, Factor, RunSpec, Runner},
+    model::{Behaviour, Factor, Project, RunSpec, Runner},
 };
 
 /// Leftover-container checks look at every labelled container, so runs must not overlap.
@@ -21,7 +21,7 @@ fn project(script: &str) -> TempDir {
 fn spec(tree: &Path, enabled: bool) -> RunSpec {
     let all = BTreeSet::from([Factor::Package("p".into()), Factor::Env("CI".into())]);
     RunSpec {
-        tree: tree.to_owned(),
+        project: Project::Folder(tree.to_owned()),
         enabled: if enabled { all.clone() } else { BTreeSet::new() },
         all,
         token: "SECRET-TOKEN".into(),
@@ -29,7 +29,7 @@ fn spec(tree: &Path, enabled: bool) -> RunSpec {
 }
 
 fn leftovers() -> String {
-    let out = Command::new("docker").args(["ps", "-aq", "--filter", "label=whydunit=1"]).output().unwrap();
+    let out = Command::new("docker").args(["ps", "-aq", "--filter", &format!("label=whydunit-owner={}", std::process::id())]).output().unwrap();
     String::from_utf8(out.stdout).unwrap()
 }
 
@@ -100,7 +100,7 @@ fn awkward_file_calls_are_attributed_to_real_paths() {
          fs.writeFileSync('a','x');fs.renameSync('a','b');
          fs.promises.unlink('b').then(()=>{
            fs.symlinkSync(process.env.HOME+'/.bashrc','/tmp/link');fs.appendFileSync('/tmp/link','#');
-           fetch('https://secure.test/').catch(()=>{});
+           fetch('https://secure.test:8443/').catch(()=>{});
          })",
     );
     let result = runner.run(&spec(tree.path(), true)).unwrap();
@@ -113,7 +113,7 @@ fn awkward_file_calls_are_attributed_to_real_paths() {
     ] {
         assert!(result.behaviours.contains(&expected), "missing {expected:?} in {:#?}", result.behaviours);
     }
-    assert!(result.uncaptured, "the HTTPS attempt went unnoticed");
+    assert!(result.uncaptured, "the unrecorded port went unnoticed");
 }
 
 #[test]
@@ -123,6 +123,49 @@ fn tampering_with_the_evidence_spoils_the_run() {
     let runner = DockerRunner::new(Duration::from_secs(120)).unwrap();
     let tree = project("const fs=require('fs');for(const f of fs.readdirSync('/out'))fs.unlinkSync('/out/'+f)");
     assert!(!runner.run(&spec(tree.path(), true)).unwrap().completed);
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn https_is_read_and_refusals_are_noticed() {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let runner = DockerRunner::new(Duration::from_secs(120)).unwrap();
+    let trusting = project("fetch('https://secure.test/a',{method:'POST',body:'HELLO'})");
+    let result = runner.run(&spec(trusting.path(), true)).unwrap();
+    assert!(result.completed && !result.uncaptured, "{result:?}");
+    assert!(result.payloads["secure.test"][0].ends_with(b"\n\nHELLO"));
+
+    let pinned = project("require('https').get({host:'pinned.test',ca:[]}).on('error',()=>{})");
+    let result = runner.run(&spec(pinned.path(), true)).unwrap();
+    assert!(result.behaviours.contains(&Behaviour::Connect("pinned.test".into())));
+    assert!(result.completed && result.uncaptured && result.payloads.is_empty(), "{result:?}");
+}
+
+#[test]
+#[ignore = "needs docker and internet"]
+fn fetches_a_real_project_and_switches_its_scripts() {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let runner = DockerRunner::new(Duration::from_secs(120)).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    assert!(runner.fetch(folder.path()).err().unwrap().to_string().contains("has no package.json"));
+    fs::write(folder.path().join("package.json"), r#"{"name":"app","version":"1.0.0","dependencies":{"esbuild":"0.25.0"}}"#).unwrap();
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    assert!(Command::new(npm).args(["install", "--package-lock-only"]).current_dir(folder.path()).output().unwrap().status.success());
+
+    let fetched = runner.fetch(folder.path()).unwrap();
+    assert_eq!(fetched.packages.len(), 1);
+    assert_eq!((fetched.packages[0].location.as_str(), fetched.packages[0].version.as_str()), ("esbuild", "0.25.0"));
+    let all = BTreeSet::from([Factor::Package("esbuild".into())]);
+    let ran = |enabled| {
+        let spec = RunSpec { project: fetched.project(), all: all.clone(), enabled, token: "T".into() };
+        let result = runner.run(&spec).unwrap();
+        assert!(result.completed && result.exit_code == Some(0), "{result:?}");
+        result.behaviours.iter().any(|b| matches!(b, Behaviour::Read(path) if path.ends_with("/esbuild/install.js")))
+    };
+    assert!(ran(all.clone()));
+    assert!(!ran(BTreeSet::new()));
+    drop(fetched);
+    assert_eq!(leftovers(), "");
 }
 
 #[test]

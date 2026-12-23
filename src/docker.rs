@@ -4,13 +4,13 @@
 //! shares that network, so the code under test can reach nothing else.
 
 use crate::{
-    model::{Behaviour, Factor, RunResult, RunSpec, Runner},
+    model::{Behaviour, Factor, Project, RunResult, RunSpec, Runner},
     policy::normalise,
     strace::parse_traces,
 };
 use anyhow::{Context, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
@@ -22,8 +22,11 @@ use std::{
 };
 use tempfile::TempDir;
 
-pub const IMAGE: &str = "whydunit-runner:dev";
+pub const IMAGE: &str = "whydunit-runner:1";
 const SINK_START_LIMIT: Duration = Duration::from_secs(30);
+const FETCH_LIMIT: Duration = Duration::from_secs(600);
+/// Nothing else is copied, so tokens in `.npmrc` or `.env` stay on the host.
+const PROJECT_FILES: [&str; 2] = ["package.json", "package-lock.json"];
 const MAX_EVIDENCE_FILE: u64 = 64 * 1024 * 1024;
 const POLL: Duration = Duration::from_millis(50);
 
@@ -50,6 +53,8 @@ pub struct DockerRunner {
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum SinkEvent {
     Ready,
+    /// Traffic arrived that could not be read.
+    Unread,
     Dns { host: String },
     Http { host: String, request_b64: String },
 }
@@ -81,6 +86,7 @@ impl DockerRunner {
         }
         // Interrupted sessions leave containers that stop themselves; clear old ones.
         answers(&["container", "prune", "--force", "--filter", "label=whydunit=1", "--filter", "until=10m"]);
+        answers(&["image", "prune", "--all", "--force", "--filter", "label=whydunit-project=1", "--filter", "until=24h"]);
         let settings = tempfile::tempdir()?;
         fs::write(settings.path().join("resolv.conf"), "nameserver 127.0.0.1\n")?;
         Ok(Self { program: program.to_owned(), timeout, settings, next_id: AtomicU64::new(0) })
@@ -95,20 +101,74 @@ impl DockerRunner {
     }
 
     /// Creates a stopped container that is removed when the guard is dropped.
-    fn create(&self, name: String, network: &str, options: &[&str], script: &str) -> anyhow::Result<Container<'_>> {
-        let resolv = format!("{}:/etc/resolv.conf:ro", self.settings.path().join("resolv.conf").display());
-        let container = Container { runner: self, name };
+    fn create(&self, image: &str, role: &str, options: &[&str], script: &str, limit: Duration) -> anyhow::Result<Container<'_>> {
+        let number = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let owner = format!("whydunit-owner={}", std::process::id());
+        let container = Container { runner: self, name: format!("whydunit-{}-{number}-{role}", std::process::id()) };
         let mut args = vec![
-            "create", "--label", "whydunit=1", "--name", &container.name, "--network", network,
+            "create", "--label", "whydunit=1", "--label", &owner, "--name", &container.name,
             "--memory", "1g", "--pids-limit", "512", "--security-opt", "no-new-privileges",
-            "-v", &resolv,
         ];
         args.extend(options);
         // The container stops itself even if this program is killed first.
-        let lifetime = (self.timeout + SINK_START_LIMIT * 2).as_secs().to_string();
-        args.extend([IMAGE, "timeout", "--signal=KILL", &lifetime, "node", script]);
+        let lifetime = (limit + SINK_START_LIMIT * 2).as_secs().to_string();
+        args.extend([image, "timeout", "--signal=KILL", &lifetime, "node", script]);
         self.docker(&args)?;
         Ok(container)
+    }
+
+    /// Downloads a project's packages, without running any of their code.
+    pub fn fetch(&self, folder: &Path) -> anyhow::Result<Fetched<'_>> {
+        for file in PROJECT_FILES {
+            if !folder.join(file).is_file() {
+                bail!("{} has no {file}. Run `npm install --package-lock-only` there first.", folder.display());
+            }
+        }
+        let options = ["--cap-drop", "ALL", "--user", "node"];
+        let container = self.create(IMAGE, "fetch", &options, "/opt/whydunit/fetch.js", FETCH_LIMIT)?;
+        for file in PROJECT_FILES {
+            self.docker(&["cp", path(&folder.join(file))?, &format!("{}:/input/{file}", container.name)])?;
+        }
+        container.start()?;
+        if !container.finishes_within(FETCH_LIMIT)? {
+            bail!("downloading the packages took too long");
+        }
+        let logs = Command::new(&self.program).args(["logs", &container.name]).output()?;
+        if self.docker(&["inspect", "--format", "{{.State.ExitCode}}", &container.name])?.trim() != "0" {
+            bail!("the packages could not be downloaded:\n{}", String::from_utf8_lossy(&logs.stderr).trim());
+        }
+        let packages = serde_json::from_slice(&logs.stdout).context("unexpected output from the download step")?;
+        let image = format!("whydunit-project:{}", container.name);
+        self.docker(&["commit", "--change", "LABEL whydunit-project=1", &container.name, &image])?;
+        Ok(Fetched { runner: self, image, packages })
+    }
+}
+
+/// A package that runs code when it is installed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Package {
+    /// The install path below `node_modules`.
+    pub location: String,
+    pub name: String,
+    pub version: String,
+}
+
+/// A downloaded project, kept as an image until this is dropped.
+pub struct Fetched<'a> {
+    runner: &'a DockerRunner,
+    image: String,
+    pub packages: Vec<Package>,
+}
+
+impl Fetched<'_> {
+    pub fn project(&self) -> Project {
+        Project::Image(self.image.clone())
+    }
+}
+
+impl Drop for Fetched<'_> {
+    fn drop(&mut self) {
+        let _ = self.runner.docker(&["rmi", "-f", &self.image]);
     }
 }
 
@@ -163,8 +223,9 @@ impl Drop for Container<'_> {
 
 impl Runner for DockerRunner {
     fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
-        let id = format!("whydunit-{}-{}", std::process::id(), self.next_id.fetch_add(1, Ordering::Relaxed));
-        let sink = self.create(format!("{id}-sink"), "none", &[], "/opt/whydunit/sink.js")?;
+        let resolv = format!("{}:/etc/resolv.conf:ro", path(&self.settings.path().join("resolv.conf"))?);
+        let options = ["--network", "none", "-v", &resolv];
+        let sink = self.create(IMAGE, "sink", &options, "/opt/whydunit/sink.js", self.timeout)?;
         sink.start()?;
         let deadline = Instant::now() + SINK_START_LIMIT;
         while !sink.sink_events()?.iter().any(|event| matches!(event, SinkEvent::Ready)) {
@@ -175,17 +236,19 @@ impl Runner for DockerRunner {
         }
 
         let network = format!("container:{}", sink.name);
-        let target = self.create(
-            format!("{id}-target"),
-            &network,
-            &["--cap-drop", "ALL", "--user", "node"],
-            "/opt/whydunit/entry.js",
-        )?;
+        let options = ["--network", &network, "-v", &resolv, "--cap-drop", "ALL", "--user", "node"];
+        let image = match &spec.project {
+            Project::Folder(_) => IMAGE,
+            Project::Image(name) => name,
+        };
+        let target = self.create(image, "target", &options, "/opt/whydunit/entry.js", self.timeout)?;
         let folder = tempfile::tempdir()?;
         let config = folder.path().join("run.json");
         fs::write(&config, run_config(spec).to_string())?;
         self.docker(&["cp", path(&config)?, &format!("{}:/input/run.json", target.name)])?;
-        self.docker(&["cp", path(&spec.tree)?, &format!("{}:/input/tree", target.name)])?;
+        if let Project::Folder(tree) = &spec.project {
+            self.docker(&["cp", path(tree)?, &format!("{}:/input/tree", target.name)])?;
+        }
         target.start()?;
         if !target.finishes_within(self.timeout)? {
             return Ok(RunResult::default());
@@ -262,6 +325,7 @@ fn collect(output: &Path, events: Vec<SinkEvent>) -> anyhow::Result<RunResult> {
     for event in events {
         match event {
             SinkEvent::Ready => {}
+            SinkEvent::Unread => result.uncaptured = true,
             SinkEvent::Dns { host } => {
                 result.behaviours.insert(normalise(Behaviour::Connect(host)));
             }

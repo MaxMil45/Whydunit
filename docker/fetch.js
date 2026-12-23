@@ -1,0 +1,36 @@
+// Downloads a project's packages without running their code, then lists the
+// packages that would run code during an install.
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+for (const file of ['package.json', 'package-lock.json']) fs.copyFileSync(`/input/${file}`, `/work/${file}`);
+const result = spawnSync('npm', ['ci', '--ignore-scripts', '--no-fund', '--no-audit'], {
+  cwd: '/work',
+  stdio: ['ignore', 2, 2], // stdout is reserved for the list
+});
+if (result.status !== 0) process.exit(1);
+fs.rmSync('/home/node/.npm', { recursive: true, force: true });
+
+const found = [];
+function scan(modules, prefix) {
+  if (!fs.existsSync(modules)) return;
+  for (const entry of fs.readdirSync(modules, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const folder = path.join(modules, entry.name);
+    const location = prefix + entry.name;
+    if (entry.name.startsWith('@')) {
+      scan(folder, `${location}/`);
+      continue;
+    }
+    const manifest = path.join(folder, 'package.json');
+    if (fs.existsSync(manifest)) {
+      const { name = location, version = '?', scripts = {}, gypfile } = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+      const builds = gypfile !== false && fs.existsSync(path.join(folder, 'binding.gyp'));
+      if (scripts.preinstall || scripts.install || scripts.postinstall || builds) found.push({ location, name, version });
+    }
+    scan(path.join(folder, 'node_modules'), `${location}/node_modules/`);
+  }
+}
+scan('/work/node_modules', '');
+process.stdout.write(JSON.stringify(found));

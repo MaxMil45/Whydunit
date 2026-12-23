@@ -1,22 +1,30 @@
 use anyhow::{Context, bail};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use whydunit::{
     docker::DockerRunner,
-    gate::{Outcome, passes, run_scenario},
+    gate::{ENVIRONMENT, Outcome, conclude, passes, run_scenario},
+    model::{Factor, Factors, RunResult, RunSpec, Runner},
+    receipt::render,
 };
 
-const USAGE: &str = "Usage: whydunit gate [--only <id>]";
+const USAGE: &str = "Usage: whydunit npm [folder] [--json <file>]\n       whydunit gate [--only <id>]";
 const RUN_LIMIT: Duration = Duration::from_secs(120);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
+        ["npm"] => npm(".", None),
+        ["npm", "--json", file] => npm(".", Some(file)),
+        ["npm", folder] if !folder.starts_with('-') => npm(folder, None),
+        ["npm", folder, "--json", file] => npm(folder, Some(file)),
         ["gate"] => gate(None),
         ["gate", "--only", id] => gate(Some(id)),
         _ => Err(anyhow::anyhow!(USAGE)),
@@ -28,6 +36,45 @@ fn main() -> ExitCode {
             eprintln!("{error:#}");
             ExitCode::from(2)
         }
+    }
+}
+
+/// Succeeds whenever the investigation finished, whatever it found.
+fn npm(folder: &str, json: Option<&str>) -> anyhow::Result<bool> {
+    let runner = DockerRunner::new(RUN_LIMIT)?;
+    eprintln!("Downloading packages without running them...");
+    let fetched = runner.fetch(Path::new(folder))?;
+    let packages = &fetched.packages;
+    let mut findings = Vec::new();
+    let mut influence = BTreeMap::new();
+    if !packages.is_empty() {
+        eprintln!("{} packages run code during install. Experimenting...", packages.len());
+        let mut factors: Factors = packages.iter().map(|p| Factor::Package(p.location.clone())).collect();
+        factors.extend(ENVIRONMENT.iter().map(|name| Factor::Env((*name).into())));
+        let counted = Counted { runner: &runner, count: AtomicUsize::new(0) };
+        let result = conclude(&counted, &fetched.project(), &factors, &mut findings, &mut influence);
+        eprintln!();
+        result?;
+    }
+    print!("{}", render(packages, &findings, &influence));
+    if let Some(file) = json {
+        let report = serde_json::json!({ "packages": packages, "findings": findings, "influence": influence });
+        fs::write(file, serde_json::to_vec_pretty(&report)?).with_context(|| format!("could not write {file}"))?;
+    }
+    Ok(true)
+}
+
+/// Shows progress as experiments finish.
+struct Counted<'a> {
+    runner: &'a DockerRunner,
+    count: AtomicUsize,
+}
+
+impl Runner for Counted<'_> {
+    fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
+        let result = self.runner.run(spec);
+        eprint!("\r{} experiments", self.count.fetch_add(1, Ordering::Relaxed) + 1);
+        result
     }
 }
 

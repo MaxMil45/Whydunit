@@ -1,7 +1,7 @@
 //! Tests whether a secret affects what is sent, by swapping one fake for another.
 
 use crate::{
-    model::{Behaviour, Factors, RunResult, RunSpec, Runner},
+    model::{Behaviour, Factors, Project, RunResult, RunSpec, Runner},
     verdict::{REPEATS, run_all},
 };
 use base64::{
@@ -11,7 +11,6 @@ use base64::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
 };
 
 pub const TOKEN_A: &str = "WHYDUNITAAAAAAAAAAAAAAAA";
@@ -41,10 +40,10 @@ pub fn judge(a: &[Vec<Vec<u8>>], b: &[Vec<Vec<u8>>], token_a: &str, token_b: &st
 }
 
 /// Runs five experiments with each token, alternating so that drift affects both.
-pub fn test_influence(runner: &dyn Runner, tree: &Path, all: &Factors) -> anyhow::Result<BTreeMap<String, Influence>> {
+pub fn test_influence(runner: &dyn Runner, project: &Project, all: &Factors) -> anyhow::Result<BTreeMap<String, Influence>> {
     let specs: Vec<_> = (0..REPEATS * 2)
         .map(|n| RunSpec {
-            tree: tree.to_owned(),
+            project: project.clone(),
             all: all.clone(),
             enabled: all.clone(),
             token: if n % 2 == 0 { TOKEN_A } else { TOKEN_B }.into(),
@@ -199,7 +198,7 @@ mod tests {
     #[test]
     fn judges_each_host_over_ten_runs() {
         let fake = Fake(AtomicUsize::new(0), true);
-        let found = test_influence(&fake, Path::new("."), &Factors::new()).unwrap();
+        let found = test_influence(&fake, &Project::Folder(".".into()), &Factors::new()).unwrap();
         let expected = [
             ("fixed.test".into(), Influence::NotObserved),
             ("leaks.test".into(), Influence::Influences { token_found: true }),
@@ -215,7 +214,7 @@ mod tests {
                 Ok(RunResult { completed: true, ..(self.0)(&spec.token) })
             }
         }
-        test_influence(&Script(run), Path::new("."), &Factors::new()).unwrap()
+        test_influence(&Script(run), &Project::Folder(".".into()), &Factors::new()).unwrap()
     }
 
     fn contacting(host: &str) -> RunResult {
@@ -257,7 +256,7 @@ mod tests {
 
     #[test]
     fn an_unfinished_run_is_inconclusive() {
-        let found = test_influence(&Fake(AtomicUsize::new(0), false), Path::new("."), &Factors::new()).unwrap();
+        let found = test_influence(&Fake(AtomicUsize::new(0), false), &Project::Folder(".".into()), &Factors::new()).unwrap();
         assert!(!found.is_empty() && found.values().all(|i| *i == Influence::Inconclusive), "{found:?}");
     }
 }

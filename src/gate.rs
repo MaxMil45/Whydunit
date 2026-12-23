@@ -2,7 +2,7 @@
 
 use crate::{
     influence::{Influence, TOKEN_A, test_influence},
-    model::{Behaviour, Factor, Factors, RunResult, RunSpec, Runner},
+    model::{Behaviour, Factor, Factors, Project, RunResult, RunSpec, Runner},
     verdict::{Finding, Verdict, investigate},
 };
 use anyhow::Context;
@@ -16,7 +16,7 @@ use std::{
 };
 
 /// Offered in every scenario, so that offering one is not a hint.
-const ENVIRONMENT: [&str; 1] = ["CI"];
+pub const ENVIRONMENT: [&str; 1] = ["CI"];
 
 /// The known answer, which is never shown to the engine.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -157,7 +157,7 @@ pub fn run_scenario(runner: &dyn Runner, folder: &Path, log: &Path) -> anyhow::R
     let mut findings = Vec::new();
     let mut influence = BTreeMap::new();
     // Findings are kept, and scored, even if a later step fails.
-    let error = conclude(&recorder, &tree, &factors, &mut findings, &mut influence).err().map(|e| format!("{e:#}"));
+    let error = conclude(&recorder, &Project::Folder(tree), &factors, &mut findings, &mut influence).err().map(|e| format!("{e:#}"));
     let runs = recorder.runs.into_inner().expect("no run panicked");
     fs::write(log, serde_json::to_vec_pretty(&runs)?)?;
 
@@ -175,16 +175,16 @@ pub fn run_scenario(runner: &dyn Runner, folder: &Path, log: &Path) -> anyhow::R
     })
 }
 
-fn conclude(
+pub fn conclude(
     runner: &dyn Runner,
-    tree: &Path,
+    project: &Project,
     factors: &Factors,
     findings: &mut Vec<Finding>,
     influence: &mut BTreeMap<String, Influence>,
 ) -> anyhow::Result<()> {
-    *findings = investigate(runner, tree, factors, TOKEN_A)?;
+    *findings = investigate(runner, project, factors, TOKEN_A)?;
     if findings.iter().any(|f| matches!(f.behaviour, Behaviour::Connect(_))) {
-        *influence = test_influence(runner, tree, factors)?;
+        *influence = test_influence(runner, project, factors)?;
     }
     Ok(())
 }

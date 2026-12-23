@@ -7,7 +7,7 @@ use std::{
 };
 
 /// Ports the fake internet records. Port 0 is only used to look up routes.
-const RECORDED_PORTS: [u16; 3] = [0, 53, 80];
+const RECORDED_PORTS: [u16; 4] = [0, 53, 80, 443];
 
 #[derive(Debug, Default)]
 pub struct Trace {
@@ -442,8 +442,8 @@ mod tests {
     #[test]
     fn local_ports_the_fake_internet_does_not_record_are_noticed() {
         let to = |port| format!(r#"connect(18<socket:[1]>, {{sa_family=AF_INET, sin_port=htons({port}), sin_addr=inet_addr("127.0.0.1")}}, 16) = -1 ECONNREFUSED (Connection refused)"#);
-        assert!(trace(&[(7, &to(443))]).uncaptured);
-        for port in [0, 53, 80] {
+        assert!(trace(&[(7, &to(8443))]).uncaptured);
+        for port in [0, 53, 80, 443] {
             assert!(!trace(&[(7, &to(port))]).uncaptured, "{port}");
         }
     }

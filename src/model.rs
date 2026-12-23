@@ -26,9 +26,18 @@ pub enum Factor {
 
 pub type Factors = BTreeSet<Factor>;
 
+/// Where the project under test comes from.
+#[derive(Clone, Debug)]
+pub enum Project {
+    /// A folder copied into each container.
+    Folder(PathBuf),
+    /// A Docker image that already holds the fetched project.
+    Image(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct RunSpec {
-    pub tree: PathBuf,
+    pub project: Project,
     pub all: Factors,
     pub enabled: Factors,
     pub token: String,

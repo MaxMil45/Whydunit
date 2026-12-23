@@ -4,7 +4,8 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const config = JSON.parse(fs.readFileSync('/input/run.json', 'utf8'));
-fs.cpSync('/input/tree', '/work', { recursive: true });
+// A fetched project is already in /work.
+if (fs.existsSync('/input/tree')) fs.cpSync('/input/tree', '/work', { recursive: true });
 fs.mkdirSync('/home/node/.aws', { recursive: true });
 fs.writeFileSync('/home/node/.aws/credentials', config.token);
 
@@ -13,6 +14,7 @@ for (const location of config.disabled_packages) {
   const manifest = path.join('/work/node_modules', location, 'package.json');
   const contents = JSON.parse(fs.readFileSync(manifest, 'utf8'));
   delete contents.scripts;
+  contents.gypfile = false; // npm otherwise builds any package with a binding.gyp
   fs.writeFileSync(manifest, JSON.stringify(contents));
 }
 
