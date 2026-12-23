@@ -3,4 +3,5 @@
 pub mod docker;
 pub mod model;
 pub mod policy;
+pub mod search;
 pub mod strace;
