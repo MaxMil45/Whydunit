@@ -1,0 +1,6 @@
+{
+  "name": "vite-sample",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": { "vite": "6.1.0" }
+}

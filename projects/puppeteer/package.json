@@ -1,0 +1,6 @@
+{
+  "name": "puppeteer-sample",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": { "puppeteer": "24.2.0" }
+}

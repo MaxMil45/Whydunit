@@ -1,0 +1,6 @@
+{
+  "name": "cypress-sample",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": { "cypress": "14.0.3" }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "nest-sample",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": { "@nestjs/core": "11.0.10" }
+}

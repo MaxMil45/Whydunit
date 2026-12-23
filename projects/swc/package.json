@@ -1,0 +1,6 @@
+{
+  "name": "swc-sample",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": { "@swc/core": "1.10.16" }
+}

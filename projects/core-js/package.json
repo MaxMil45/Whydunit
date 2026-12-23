@@ -1,0 +1,6 @@
+{
+  "name": "core-js-sample",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": { "core-js": "3.40.0" }
+}

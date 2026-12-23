@@ -1,0 +1,6 @@
+{
+  "name": "bcrypt-sample",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": { "bcrypt": "5.1.1" }
+}

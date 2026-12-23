@@ -1,0 +1,6 @@
+{
+  "name": "sqlite3-sample",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": { "better-sqlite3": "11.8.1" }
+}
