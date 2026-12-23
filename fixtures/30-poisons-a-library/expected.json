@@ -1,0 +1,29 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Tamper": "/work/node_modules/library/index.js"
+      },
+      "causes": [
+        [
+          {
+            "Package": "meddler"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Tamper": "/work/index.js"
+      },
+      "causes": [
+        [
+          {
+            "Package": "meddler"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {}
+}

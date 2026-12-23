@@ -12,6 +12,7 @@ const result = spawnSync('npm', ['ci', '--ignore-scripts', '--no-fund', '--no-au
 if (result.status !== 0) process.exit(1);
 fs.rmSync('/home/node/.npm', { recursive: true, force: true });
 
+const text = (value, otherwise) => (typeof value === 'string' && value ? value : otherwise);
 const found = [];
 function scan(modules, prefix) {
   if (!fs.existsSync(modules)) return;
@@ -25,9 +26,13 @@ function scan(modules, prefix) {
     }
     const manifest = path.join(folder, 'package.json');
     if (fs.existsSync(manifest)) {
-      const { name = location, version = '?', scripts = {}, gypfile } = JSON.parse(fs.readFileSync(manifest, 'utf8'));
-      const builds = gypfile !== false && fs.existsSync(path.join(folder, 'binding.gyp'));
-      if (scripts.preinstall || scripts.install || scripts.postinstall || builds) found.push({ location, name, version });
+      // Published packages can hold anything here, including null.
+      const contents = JSON.parse(fs.readFileSync(manifest, 'utf8').replace(/^\uFEFF/, '')) ?? {};
+      const scripts = contents.scripts ?? {};
+      const builds = contents.gypfile !== false && fs.existsSync(path.join(folder, 'binding.gyp'));
+      if (scripts.preinstall || scripts.install || scripts.postinstall || builds) {
+        found.push({ location, name: text(contents.name, location), version: text(contents.version, '?') });
+      }
     }
     scan(path.join(folder, 'node_modules'), `${location}/node_modules/`);
   }

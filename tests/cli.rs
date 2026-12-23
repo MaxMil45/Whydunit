@@ -21,3 +21,17 @@ fn explains_usage() {
         assert!(message.contains("Usage: whydunit npm [folder]"), "{message}");
     }
 }
+
+#[test]
+fn answers_help_and_version_without_docker() {
+    for (args, expected) in [
+        (&["--help"][..], "Usage: whydunit npm [folder]"),
+        (&["npm", "-h"], "Usage: whydunit npm [folder]"),
+        (&["--version"], env!("CARGO_PKG_VERSION")),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_whydunit")).args(args).env("PATH", "").output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains(expected), "{text}");
+    }
+}

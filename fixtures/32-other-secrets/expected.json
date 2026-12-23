@@ -1,0 +1,55 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Read": "/home/node/.ssh/id_ed25519"
+      },
+      "causes": [
+        [
+          {
+            "Package": "collector"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Read": "/home/node/.git-credentials"
+      },
+      "causes": [
+        [
+          {
+            "Package": "collector"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Read": "/home/node/.npmrc"
+      },
+      "causes": [
+        [
+          {
+            "Package": "collector"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Connect": "collector.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "collector"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "collector.test": "TokenFound"
+  }
+}

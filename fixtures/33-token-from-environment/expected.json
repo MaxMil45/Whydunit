@@ -1,0 +1,19 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "environment.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "collector"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "environment.test": "TokenFound"
+  }
+}

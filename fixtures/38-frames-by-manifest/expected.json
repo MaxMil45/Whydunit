@@ -1,0 +1,19 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "manifest.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "framer"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "manifest.test": "NotObserved"
+  }
+}

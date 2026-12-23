@@ -1,9 +1,11 @@
 //! Runs scenarios with known answers and scores what the engine concluded.
 
 use crate::{
-    influence::{Influence, TOKEN_A, test_influence},
-    model::{Behaviour, Factor, Factors, Project, RunResult, RunSpec, Runner},
-    verdict::{Finding, Verdict, investigate},
+    conclude::{Conclusions, Recorder, conclude},
+    influence::Influence,
+    model::{Behaviour, Factor, Factors, Project, Runner},
+    secrets::Secrets,
+    verdict::Verdict,
 };
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -11,7 +13,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
-    sync::Mutex,
     time::Instant,
 };
 
@@ -24,6 +25,16 @@ pub const ENVIRONMENT: [&str; 1] = ["CI"];
 pub struct Expected {
     pub findings: Vec<ExpectedFinding>,
     pub influence: BTreeMap<String, ExpectedInfluence>,
+    /// Which cause leaks, for hosts that several contact.
+    #[serde(default)]
+    pub by_cause: BTreeMap<String, Vec<ExpectedCause>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedCause {
+    pub cause: Factors,
+    pub influence: ExpectedInfluence,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -39,6 +50,7 @@ pub struct ExpectedFinding {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum ExpectedInfluence {
     TokenFound,
+    Changed,
     NotObserved,
     Inconclusive,
 }
@@ -50,17 +62,17 @@ pub struct Score {
 }
 
 impl ExpectedInfluence {
-    fn matches(self, found: Influence) -> bool {
-        matches!(
-            (self, found),
-            (Self::TokenFound, Influence::Influences { token_found: true })
-                | (Self::NotObserved, Influence::NotObserved)
-                | (Self::Inconclusive, Influence::Inconclusive)
-        )
+    fn matches(self, found: &Influence) -> bool {
+        match (self, found) {
+            (Self::TokenFound, Influence::Influences { found }) => !found.is_empty(),
+            (Self::Changed, Influence::Influences { found }) => found.is_empty(),
+            (Self::NotObserved, Influence::NotObserved) | (Self::Inconclusive, Influence::Inconclusive) => true,
+            _ => false,
+        }
     }
 }
 
-pub fn score(expected: &Expected, findings: &[Finding], influence: &BTreeMap<String, Influence>) -> Score {
+pub fn score(expected: &Expected, Conclusions { findings, influence, by_cause }: &Conclusions) -> Score {
     let answers: BTreeMap<&Behaviour, BTreeSet<&Factors>> =
         expected.findings.iter().map(|f| (&f.behaviour, f.causes.iter().collect())).collect();
     let rewritten = |b: &Behaviour| expected.findings.iter().find(|f| f.behaviour == *b).map(|f| &f.rewritten);
@@ -80,7 +92,13 @@ pub fn score(expected: &Expected, findings: &[Finding], influence: &BTreeMap<Str
         false_accusations += named.difference(&guilty).count();
     }
     let influence_matches = influence.len() == expected.influence.len()
-        && expected.influence.iter().all(|(host, want)| influence.get(host).is_some_and(|got| want.matches(*got)));
+        && expected.influence.iter().all(|(host, want)| influence.get(host).is_some_and(|got| want.matches(got)));
+    all_match &= expected.by_cause.iter().all(|(host, wanted)| {
+        by_cause.get(host).is_some_and(|got| {
+            got.len() == wanted.len()
+                && wanted.iter().all(|want| got.iter().any(|got| got.cause == want.cause && want.influence.matches(&got.influence)))
+        })
+    });
     Score { correct: all_match && influence_matches, false_accusations }
 }
 
@@ -127,26 +145,26 @@ pub struct Outcome {
     pub id: String,
     pub planted: bool,
     pub score: Score,
-    pub findings: Vec<Finding>,
-    pub influence: BTreeMap<String, Influence>,
+    #[serde(flatten)]
+    pub conclusions: Conclusions,
     /// Why the investigation could not finish, if it could not.
     pub error: Option<String>,
     pub experiments: usize,
     pub seconds: f64,
 }
 
-const PLANTED: usize = 22;
-const CLEAN: usize = 3;
+const PLANTED: usize = 42;
+const CLEAN: usize = 5;
 
-/// Every clean answer and all but one planted answer must be right, nobody wrongly
-/// accused, and every investigation finished.
+/// Every answer must be right, nobody wrongly accused, and every investigation finished.
+/// The planted behaviour is the same in every run, so there is no excuse for a miss.
 pub fn passes(outcomes: &[Outcome]) -> bool {
     let count = |planted: bool, correct: bool| {
         outcomes.iter().filter(|o| o.planted == planted && (o.score.correct || !correct)).count()
     };
     count(true, false) == PLANTED
         && count(false, false) == CLEAN
-        && count(true, true) + 1 >= PLANTED
+        && count(true, true) == PLANTED
         && count(false, true) == CLEAN
         && outcomes.iter().all(|o| o.score.false_accusations == 0 && o.error.is_none())
 }
@@ -162,86 +180,44 @@ pub fn run_scenario(runner: &dyn Runner, folder: &Path, log: &Path) -> anyhow::R
     factors.extend(ENVIRONMENT.iter().map(|name| Factor::Env((*name).into())));
 
     let started = Instant::now();
-    let recorder = Recorder { runner, runs: Mutex::default() };
-    let mut findings = Vec::new();
-    let mut influence = BTreeMap::new();
+    let recorder = Recorder::new(runner);
+    let mut conclusions = Conclusions::default();
     // Findings are kept, and scored, even if a later step fails.
-    let error = conclude(&recorder, &Project::Folder(tree), &factors, &mut findings, &mut influence).err().map(|e| format!("{e:#}"));
-    let runs = recorder.runs.into_inner().expect("no run panicked");
+    let error =
+        conclude(&recorder, &Project::Folder(tree), &factors, &Secrets::pair(), &mut conclusions).err().map(|e| format!("{e:#}"));
+    let runs = recorder.into_runs();
     fs::write(log, serde_json::to_vec_pretty(&runs)?)?;
 
-    let mut score = score(&expected, &findings, &influence);
+    let mut score = score(&expected, &conclusions);
     score.correct &= error.is_none();
     Ok(Outcome {
         id,
         planted: !expected.findings.is_empty(),
         score,
-        findings,
-        influence,
+        conclusions,
         error,
         experiments: runs.len(),
         seconds: started.elapsed().as_secs_f64(),
     })
 }
 
-pub fn conclude(
-    runner: &dyn Runner,
-    project: &Project,
-    factors: &Factors,
-    findings: &mut Vec<Finding>,
-    influence: &mut BTreeMap<String, Influence>,
-) -> anyhow::Result<()> {
-    *findings = investigate(runner, project, factors, TOKEN_A)?;
-    if !findings.iter().any(|f| matches!(f.behaviour, Behaviour::Connect(_))) {
-        return Ok(());
-    }
-    *influence = test_influence(runner, project, factors)?;
-    // Code can behave itself on a build server and not elsewhere, so check both.
-    let plain: Factors = factors.iter().filter(|f| matches!(f, Factor::Package(_))).cloned().collect();
-    if plain != *factors {
-        for (host, found) in test_influence(runner, project, &plain)? {
-            let known = influence.entry(host).or_insert(found);
-            *known = stronger(*known, found);
-        }
-    }
-    Ok(())
-}
-
-/// One positive result settles it, and doubt outweighs seeing nothing.
-fn stronger(a: Influence, b: Influence) -> Influence {
-    let rank = |influence| match influence {
-        Influence::Influences { token_found: true } => 3,
-        Influence::Influences { token_found: false } => 2,
-        Influence::Inconclusive => 1,
-        Influence::NotObserved => 0,
-    };
-    if rank(b) > rank(a) { b } else { a }
-}
-
-#[derive(Serialize)]
-struct Record {
-    enabled: Factors,
-    token: String,
-    result: RunResult,
-}
-
-struct Recorder<'a> {
-    runner: &'a dyn Runner,
-    runs: Mutex<Vec<Record>>,
-}
-
-impl Runner for Recorder<'_> {
-    fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
-        let result = self.runner.run(spec)?;
-        let record = Record { enabled: spec.enabled.clone(), token: spec.token.clone(), result: result.clone() };
-        self.runs.lock().expect("no run panicked").push(record);
-        Ok(result)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        conclude::CauseInfluence,
+        model::{RunResult, RunSpec},
+        verdict::Finding,
+    };
+
+    fn token_found() -> Influence {
+        Influence::Influences { found: BTreeSet::from(["~/.npmrc".to_owned()]) }
+    }
+
+    fn judged(expected: &Expected, findings: &[Finding], influence: impl IntoIterator<Item = (String, Influence)>) -> Score {
+        let conclusions = Conclusions { findings: findings.to_vec(), influence: influence.into_iter().collect(), ..Default::default() };
+        score(expected, &conclusions)
+    }
 
     fn set(names: &[&str]) -> Factors {
         names.iter().map(|n| Factor::Package((*n).into())).collect()
@@ -261,8 +237,7 @@ mod tests {
                 "influence":{"x.test":"TokenFound"}}"#,
         )
         .unwrap();
-        let influence = BTreeMap::from([("x.test".into(), Influence::Influences { token_found: true })]);
-        score(&expected, findings, &influence)
+        judged(&expected, findings, [("x.test".into(), token_found())])
     }
 
     #[test]
@@ -305,17 +280,17 @@ mod tests {
             ..Default::default()
         };
         let unsure = [Finding { behaviour: contact(), verdict: Verdict::Inconclusive { reason: "x".into() }, rewritten: BTreeSet::new() }];
-        assert!(score(&expected, &unsure, &BTreeMap::new()).correct);
-        assert_eq!(score(&expected, &proven(&[&["a"]]), &BTreeMap::new()), Score { correct: false, false_accusations: 1 });
+        assert!(judged(&expected, &unsure, []).correct);
+        assert_eq!(judged(&expected, &proven(&[&["a"]]), []), Score { correct: false, false_accusations: 1 });
     }
 
     #[test]
     fn findings_survive_a_later_error() {
-        /// Accuses `p`, then fails as soon as the second token is used.
+        /// Accuses `p`, then fails as soon as secrets are swapped.
         struct Breaks;
         impl Runner for Breaks {
             fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
-                anyhow::ensure!(spec.token == TOKEN_A, "docker went away");
+                anyhow::ensure!(spec.stage != crate::model::Stage::Secret, "docker went away");
                 Ok(RunResult {
                     completed: true,
                     exit_code: Some(0),
@@ -336,17 +311,31 @@ mod tests {
 
     #[test]
     fn influence_must_match_for_every_host() {
-        let expected = Expected { influence: BTreeMap::from([("x.test".into(), ExpectedInfluence::NotObserved)]), ..Default::default() };
-        let judged = |influence| score(&expected, &[], &BTreeMap::from([("x.test".into(), influence)])).correct;
-        assert!(judged(Influence::NotObserved));
-        assert!(!judged(Influence::Influences { token_found: false }));
-        assert!(!judged(Influence::Inconclusive));
-        let expected = Expected { influence: BTreeMap::from([("x.test".into(), ExpectedInfluence::TokenFound)]), ..Default::default() };
-        let judged = |token_found| {
-            score(&expected, &[], &BTreeMap::from([("x.test".into(), Influence::Influences { token_found })])).correct
+        use ExpectedInfluence::*;
+        let changed = Influence::Influences { found: BTreeSet::new() };
+        let kinds = [(NotObserved, Influence::NotObserved), (Changed, changed), (Inconclusive, Influence::Inconclusive), (TokenFound, token_found())];
+        for (n, (want, _)) in kinds.iter().enumerate() {
+            let expected = Expected { influence: BTreeMap::from([("x.test".into(), *want)]), ..Default::default() };
+            for (m, (_, got)) in kinds.iter().enumerate() {
+                assert_eq!(judged(&expected, &[], [("x.test".into(), got.clone())]).correct, n == m, "{want:?} {got:?}");
+            }
+            assert!(!judged(&expected, &[], []).correct);
+        }
+    }
+
+    #[test]
+    fn the_package_that_leaks_must_be_the_right_one() {
+        let expected: Expected = serde_json::from_str(
+            r#"{"findings":[],"influence":{},"by_cause":{"x.test":[{"cause":[{"Package":"a"}],"influence":"TokenFound"},{"cause":[{"Package":"b"}],"influence":"NotObserved"}]}}"#,
+        )
+        .unwrap();
+        let blamed = |leaks: &str, honest: &str| {
+            let one = |name: &str, influence| CauseInfluence { cause: set(&[name]), influence };
+            let by_cause = BTreeMap::from([("x.test".into(), vec![one(leaks, token_found()), one(honest, Influence::NotObserved)])]);
+            score(&expected, &Conclusions { by_cause, ..Default::default() }).correct
         };
-        assert!(judged(true) && !judged(false));
-        assert!(!score(&expected, &[], &BTreeMap::new()).correct);
+        assert!(blamed("a", "b") && !blamed("b", "a"));
+        assert!(!score(&expected, &Conclusions::default()).correct);
     }
 
     #[test]
@@ -379,63 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn conclude_tests_secret_influence_for_non_ci_hosts() {
-        struct NonCiLeak;
-        impl Runner for NonCiLeak {
-            fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
-                let active = spec.enabled.contains(&Factor::Package("p".into())) && !spec.enabled.contains(&Factor::Env("CI".into()));
-                Ok(RunResult {
-                    completed: true,
-                    exit_code: Some(0),
-                    behaviours: active.then(contact).into_iter().collect(),
-                    payloads: active
-                        .then(|| ("x.test".into(), vec![spec.token.clone().into_bytes()]))
-                        .into_iter()
-                        .collect(),
-                    ..Default::default()
-                })
-            }
-        }
-        let factors = Factors::from([Factor::Package("p".into()), Factor::Env("CI".into())]);
-        let mut findings = Vec::new();
-        let mut influence = BTreeMap::new();
-        conclude(&NonCiLeak, &Project::Folder(".".into()), &factors, &mut findings, &mut influence).unwrap();
-        assert_eq!(
-            findings,
-            [Finding {
-                behaviour: contact(),
-                verdict: Verdict::Proven { causes: vec![Factors::from([Factor::Package("p".into()), Factor::EnvUnset("CI".into())])] },
-                rewritten: BTreeSet::new(),
-            }]
-        );
-        assert_eq!(influence, BTreeMap::from([("x.test".into(), Influence::Influences { token_found: true })]));
-    }
-
-    #[test]
-    fn a_secret_sent_only_outside_ci_is_not_called_unobserved() {
-        /// Always contacts the host, but includes the token only when CI is unset.
-        struct Careful;
-        impl Runner for Careful {
-            fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
-                let on = spec.enabled.contains(&Factor::Package("p".into()));
-                let body = if spec.enabled.contains(&Factor::Env("CI".into())) { "hello" } else { &spec.token };
-                Ok(RunResult {
-                    completed: true,
-                    exit_code: Some(0),
-                    behaviours: on.then(contact).into_iter().collect(),
-                    payloads: on.then(|| ("x.test".into(), vec![body.as_bytes().to_vec()])).into_iter().collect(),
-                    ..Default::default()
-                })
-            }
-        }
-        let factors = Factors::from([Factor::Package("p".into()), Factor::Env("CI".into())]);
-        let (mut findings, mut influence) = (Vec::new(), BTreeMap::new());
-        conclude(&Careful, &Project::Folder(".".into()), &factors, &mut findings, &mut influence).unwrap();
-        assert_eq!(influence["x.test"], Influence::Influences { token_found: true });
-    }
-
-    #[test]
-    fn gate_allows_one_planted_miss_and_nothing_else() {
+    fn gate_allows_no_mistakes() {
         let outcomes = |planted_wrong: usize, clean_wrong: usize, false_accusations| -> Vec<Outcome> {
             (0..PLANTED + CLEAN)
                 .map(|n| {
@@ -445,8 +378,7 @@ mod tests {
                         id: n.to_string(),
                         planted,
                         score: Score { correct, false_accusations: if n == 0 { false_accusations } else { 0 } },
-                        findings: vec![],
-                        influence: BTreeMap::new(),
+                        conclusions: Conclusions::default(),
                         error: None,
                         experiments: 0,
                         seconds: 0.0,
@@ -455,12 +387,11 @@ mod tests {
                 .collect()
         };
         assert!(passes(&outcomes(0, 0, 0)));
-        assert!(passes(&outcomes(1, 0, 0)));
-        assert!(!passes(&outcomes(2, 0, 0)));
+        assert!(!passes(&outcomes(1, 0, 0)));
         assert!(!passes(&outcomes(0, 1, 0)));
-        assert!(!passes(&outcomes(1, 0, 1)));
+        assert!(!passes(&outcomes(0, 0, 1)));
         assert!(!passes(&outcomes(0, 0, 0)[1..]));
-        let mut errored = outcomes(1, 0, 0);
+        let mut errored = outcomes(0, 0, 0);
         errored[0].error = Some("docker went away".into());
         assert!(!passes(&errored));
     }

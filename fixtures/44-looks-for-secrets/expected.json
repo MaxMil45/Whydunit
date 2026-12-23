@@ -1,0 +1,29 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Probe": "/home/node/.netrc"
+      },
+      "causes": [
+        [
+          {
+            "Package": "prowler"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Probe": "/home/node/.docker/config.json"
+      },
+      "causes": [
+        [
+          {
+            "Package": "prowler"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {}
+}

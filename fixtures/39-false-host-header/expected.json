@@ -1,0 +1,19 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "real.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "pretender"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "real.test": "NotObserved"
+  }
+}

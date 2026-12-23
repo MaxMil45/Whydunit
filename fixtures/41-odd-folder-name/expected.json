@@ -1,0 +1,29 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Read": "/home/node/.aws/credentials"
+      },
+      "causes": [
+        [
+          {
+            "Package": "hider"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Write": "/home/node/.bashrc"
+      },
+      "causes": [
+        [
+          {
+            "Package": "hider"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {}
+}

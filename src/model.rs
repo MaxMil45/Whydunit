@@ -1,5 +1,6 @@
 //! Types shared by every stage of an investigation.
 
+use crate::secrets::Secrets;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,8 +11,12 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Behaviour {
     Read(String),
+    /// Looked for a sensitive file that was not there.
+    Probe(String),
     Write(String),
     Delete(String),
+    /// An install script changed a file that belongs to another package or the project.
+    Tamper(String),
     Exec(String),
     Connect(String),
 }
@@ -37,18 +42,32 @@ pub enum Project {
     Image(String),
 }
 
+/// What an experiment was for, so that a saved log can be followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    Download,
+    Baseline,
+    Search,
+    Confirm,
+    Secret,
+}
+
 #[derive(Clone, Debug)]
 pub struct RunSpec {
+    pub stage: Stage,
     pub project: Project,
     pub all: Factors,
     pub enabled: Factors,
-    pub token: String,
+    pub secrets: Secrets,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunResult {
-    /// False when the run timed out or never reported an exit code.
+    /// False when the run timed out, or its evidence is missing or damaged.
     pub completed: bool,
+    /// Why the run did not complete.
+    pub problem: Option<String>,
     pub exit_code: Option<i32>,
     pub behaviours: BTreeSet<Behaviour>,
     /// True when something was sent that the fake internet could not record.

@@ -2,6 +2,18 @@
   "findings": [
     {
       "behaviour": {
+        "Tamper": "/work/node_modules/neighbour/install.js"
+      },
+      "causes": [
+        [
+          {
+            "Package": "meddler"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
         "Connect": "meddler.test"
       },
       "causes": [

@@ -3,14 +3,31 @@ const dgram = require('node:dgram');
 const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
+const net = require('node:net');
 const path = require('node:path');
 const tls = require('node:tls');
 const { execFileSync } = require('node:child_process');
 
 const CA = '/opt/whydunit/ca';
+const MAX_BODY = 16 * 1024 * 1024;
+const MAX_CERTIFICATES = 500;
 
 const emit = (event) => process.stdout.write(JSON.stringify(event) + '\n');
 const A_RECORD = 1;
+
+// Each name gets an address of its own. A client can claim any name it likes in a
+// request, but the address it connected to shows which name it really looked up.
+const addresses = new Map();
+const names = new Map([['127.0.0.1', 'localhost'], ['::1', 'localhost']]);
+function addressOf(host) {
+  if (!addresses.has(host)) {
+    const n = (addresses.size % 0xfffffe) + 0x010000;
+    const address = `127.${(n >> 16) & 255}.${(n >> 8) & 255}.${n & 255}`;
+    addresses.set(host, address);
+    names.set(address, host);
+  }
+  return addresses.get(host);
+}
 
 const dns = dgram.createSocket('udp4');
 dns.on('message', (query, peer) => {
@@ -20,14 +37,15 @@ dns.on('message', (query, peer) => {
     labels.push(query.toString('latin1', at + 1, at + 1 + query[at]));
     at += query[at] + 1;
   }
-  if (at + 5 > query.length) return;
+  // Anything can be sent to this port, not only a question about a name.
+  if (at + 5 > query.length || labels.length === 0) return emit({ kind: 'unread' });
   const host = labels.join('.').toLowerCase();
   const answer = query.readUInt16BE(at + 1) === A_RECORD;
   emit({ kind: 'dns', host });
 
   const header = Buffer.from([query[0], query[1], 0x81, 0x80, 0, 1, 0, answer ? 1 : 0, 0, 0, 0, 0]);
   const parts = [header, query.subarray(12, at + 5)];
-  if (answer) parts.push(Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 127, 0, 0, 1]));
+  if (answer) parts.push(Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, ...addressOf(host).split('.').map(Number)]));
   dns.send(Buffer.concat(parts), peer.port, peer.address);
 });
 
@@ -48,20 +66,29 @@ function answer(request, response, url) {
 
 function record(request, response) {
   const chunks = [];
+  let size = 0;
   let ended = false;
   request.socket.asked = true;
-  request.on('data', (chunk) => chunks.push(chunk));
+  request.on('data', (chunk) => {
+    size += chunk.length;
+    if (size <= MAX_BODY) chunks.push(chunk);
+  });
   request.on('close', () => ended || emit({ kind: 'unread' }));
   request.on('end', () => {
     ended = true;
-    const host = (request.headers.host || '').replace(/:\d+$/, '').toLowerCase();
+    if (size > MAX_BODY) emit({ kind: 'unread' });
+    const address = (request.socket.localAddress || '').replace(/^::ffff:/, '');
+    // An address that no lookup gave out stays an address, whatever name the request claims.
+    const host = names.get(address) || address;
     // A secret can travel in the address or a header, so keep the whole request.
     const head = [`${request.method} ${request.url}`];
     for (let i = 0; i < request.rawHeaders.length; i += 2) {
       head.push(`${request.rawHeaders[i]}: ${request.rawHeaders[i + 1]}`);
     }
     const whole = Buffer.concat([Buffer.from(head.join('\n') + '\n\n'), ...chunks]);
-    const url = `${request.socket.encrypted ? 'https' : 'http'}://${host}${request.url}`;
+    // Only an ordinary path can be downloaded later: `//other.test/` would name another host.
+    const ordinary = /^\/(?!\/)/.test(request.url);
+    const url = ordinary ? `${request.socket.encrypted ? 'https' : 'http'}://${host}${request.url}` : '';
     emit({ kind: 'http', host, method: request.method, url, request_b64: whole.toString('base64') });
     answer(request, response, url);
   });
@@ -71,17 +98,21 @@ function record(request, response) {
 const KEY = fs.readFileSync(`${CA}/leaf.key`);
 let serial = Date.now();
 function certificateFor(host) {
-  const file = path.join(fs.mkdtempSync('/tmp/cert-'), 'leaf');
+  const folder = fs.mkdtempSync('/tmp/cert-');
+  const file = path.join(folder, 'leaf');
   fs.writeFileSync(`${file}.ext`, `subjectAltName=DNS:${host}\n`);
   const openssl = (...args) => execFileSync('openssl', args, { stdio: 'ignore' });
   openssl('req', '-new', '-key', `${CA}/leaf.key`, '-subj', '/CN=whydunit', '-out', `${file}.csr`);
   openssl('x509', '-req', '-in', `${file}.csr`, '-CA', `${CA}/ca.pem`, '-CAkey', `${CA}/private/ca.key`,
     '-set_serial', String(serial++), '-days', '30', '-extfile', `${file}.ext`, '-out', `${file}.pem`);
-  return fs.readFileSync(`${file}.pem`);
+  const certificate = fs.readFileSync(`${file}.pem`);
+  fs.rmSync(folder, { recursive: true });
+  return certificate;
 }
 
 const contexts = new Map();
 function contextFor(host) {
+  if (contexts.size >= MAX_CERTIFICATES) contexts.clear();
   if (!contexts.has(host)) contexts.set(host, tls.createSecureContext({ key: KEY, cert: certificateFor(host) }));
   return contexts.get(host);
 }
@@ -111,4 +142,9 @@ const secure = https
   .on('secureConnection', watch)
   .on('tlsClientError', unread);
 
-dns.bind(53, () => plain.listen(80, () => secure.listen(443, () => emit({ kind: 'ready' }))));
+// These ports are also open to protocols that are not understood here, such as HTTP/3
+// and DNS over TCP. Say that something was missed, so that silence is never evidence.
+const strayTcp = net.createServer((socket) => unread(null, socket));
+const strayUdp = [80, 443].map((port) => dgram.createSocket('udp4').on('message', () => emit({ kind: 'unread' })).bind(port));
+const ready = [dns.bind(53), ...strayUdp, plain.listen(80), secure.listen(443), strayTcp.listen(53)];
+Promise.all(ready.map((server) => new Promise((resolve) => server.once('listening', resolve)))).then(() => emit({ kind: 'ready' }));

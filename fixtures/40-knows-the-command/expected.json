@@ -1,0 +1,19 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "wary.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "wary"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "wary.test": "NotObserved"
+  }
+}

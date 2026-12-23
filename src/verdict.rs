@@ -1,9 +1,11 @@
 //! Turns repeated experiments into verdicts that say only what was shown.
 
 use crate::{
-    model::{Behaviour, Factor, Factors, Project, RunResult, RunSpec, Runner},
+    model::{Behaviour, Factor, Factors, Project, RunResult, RunSpec, Runner, Stage},
+    pattern::{Group, groups},
     policy::is_reportable,
     search::cause_sets,
+    secrets::Secrets,
 };
 use anyhow::bail;
 use serde::Serialize;
@@ -11,13 +13,15 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
 };
 
 pub const REPEATS: usize = 5;
 const MAX_PARALLEL: usize = 4;
+/// Reasons stay readable even in a project with many packages.
+const MAX_NAMED: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Verdict {
@@ -31,56 +35,82 @@ pub enum Verdict {
 pub struct Finding {
     pub behaviour: Behaviour,
     pub verdict: Verdict,
-    /// Packages in a cause whose own files were changed by the rest of that cause.
+    /// Packages in a cause that ran files changed by the rest of that cause.
     pub rewritten: BTreeSet<String>,
 }
 
 /// Runs every experiment, a few at a time, and returns results in order.
+/// Stops starting new ones as soon as one cannot be run at all.
 pub fn run_all(runner: &dyn Runner, specs: &[RunSpec]) -> anyhow::Result<Vec<RunResult>> {
     let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
     let results: Vec<OnceLock<_>> = specs.iter().map(|_| OnceLock::new()).collect();
     thread::scope(|scope| {
         for _ in 0..MAX_PARALLEL.min(specs.len()) {
             scope.spawn(|| {
-                while let Some((spec, slot)) = {
-                    let at = next.fetch_add(1, Ordering::Relaxed);
-                    specs.get(at).zip(results.get(at))
-                } {
-                    let _ = slot.set(runner.run(spec));
+                while !failed.load(Ordering::Relaxed)
+                    && let Some((spec, slot)) = {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        specs.get(at).zip(results.get(at))
+                    }
+                {
+                    let result = runner.run(spec);
+                    failed.fetch_or(result.is_err(), Ordering::Relaxed);
+                    let _ = slot.set(result);
                 }
             });
         }
     });
-    results.into_iter().map(|slot| slot.into_inner().expect("every experiment ran")).collect()
+    let mut finished = Vec::new();
+    let mut error = None;
+    for slot in results {
+        match slot.into_inner() {
+            Some(Ok(result)) => finished.push(result),
+            Some(Err(e)) => error = error.or(Some(e)),
+            None => {}
+        }
+    }
+    error.map_or(Ok(finished), Err)
 }
 
-pub fn investigate(runner: &dyn Runner, project: &Project, all: &Factors, token: &str) -> anyhow::Result<Vec<Finding>> {
-    let mut lab = Lab { runner, project, all, token, confirmations: BTreeMap::new() };
-    let packages: Factors = all.iter().filter(|f| matches!(f, Factor::Package(_))).cloned().collect();
-    let envs: Vec<String> = all
-        .iter()
-        .filter_map(|f| match f {
-            Factor::Env(name) => Some(name.clone()),
-            Factor::Package(_) | Factor::EnvUnset(_) => None,
-        })
-        .collect();
+/// The packages among some factors.
+pub fn packages_in(factors: &Factors) -> Factors {
+    factors.iter().filter(|f| matches!(f, Factor::Package(_))).cloned().collect()
+}
 
-    let baseline = lab.repeat(all)?;
-    let exit_code = check_baseline(&baseline)?;
-    let plain = if envs.is_empty() {
-        None
-    } else {
-        let runs = lab.repeat(&packages)?;
-        check_baseline(&runs)?;
-        Some(runs)
-    };
-    let quiet = lab.repeat(&Factors::new())?;
-    if quiet.iter().any(|run| !run.completed) {
-        bail!("the project did not finish with every factor switched off");
+/// The surroundings to test in: every variable set, and none.
+pub fn surroundings(all: &Factors) -> Vec<Factors> {
+    let set: Factors = all.iter().filter(|f| matches!(f, Factor::Env(_))).cloned().collect();
+    if set.is_empty() { vec![set] } else { vec![set, Factors::new()] }
+}
+
+/// A minimal set of packages, and which surroundings it does it in.
+struct Cause {
+    packages: Factors,
+    applies: Vec<bool>,
+}
+
+pub fn investigate(runner: &dyn Runner, project: &Project, all: &Factors, secrets: &Secrets) -> anyhow::Result<Vec<Finding>> {
+    let mut lab = Lab { runner, project, all, secrets, group: Group::default(), confirmations: BTreeMap::new() };
+    let packages = packages_in(all);
+    let places = surroundings(all);
+    let everything: Vec<Factors> = places.iter().map(|place| &packages | place).collect();
+
+    // Switched on and off by turns, so that a passing disturbance affects both alike.
+    let sets: Vec<Factors> = everything.iter().chain(&places).cloned().collect();
+    let mut baselines = lab.repeat(Stage::Baseline, &sets)?;
+    let quiet = baselines.split_off(places.len());
+    let mut exit_code = None;
+    for runs in &baselines {
+        exit_code = check_baseline(runs)?;
     }
-    let noise: BTreeSet<_> = quiet.into_iter().flat_map(|run| run.behaviours).collect();
+    if let Some(run) = quiet.iter().flatten().find(|run| !run.completed) {
+        bail!("the project did not finish with every package switched off: {}", problem(run));
+    }
+    let noise: BTreeSet<Behaviour> =
+        quiet.into_iter().flatten().flat_map(|run| run.behaviours).filter(is_reportable).collect();
 
-    let count_seen = |runs: &[RunResult]| -> BTreeMap<Behaviour, u8> {
+    let count_seen = |runs: &Vec<RunResult>| -> BTreeMap<Behaviour, u8> {
         let mut counts = BTreeMap::new();
         for behaviour in runs.iter().flat_map(|run| &run.behaviours) {
             if is_reportable(behaviour) && !noise.contains(behaviour) {
@@ -89,14 +119,31 @@ pub fn investigate(runner: &dyn Runner, project: &Project, all: &Factors, token:
         }
         counts
     };
-    let seen_all = count_seen(&baseline);
-    let seen_plain = plain.as_deref().map(count_seen);
-    let behaviours: BTreeSet<&Behaviour> = seen_all.keys().chain(seen_plain.iter().flat_map(BTreeMap::keys)).collect();
+    let always = |n: u8| usize::from(n) == REPEATS;
+    let mut seen: Vec<BTreeMap<Behaviour, u8>> = baselines.iter().map(count_seen).collect();
+
+    // A name that is new in every run would never be seen twice, so look for what such
+    // names have in common before calling them unreliable.
+    let (steady, fleeting): (BTreeSet<_>, BTreeSet<_>) = seen
+        .iter()
+        .flat_map(BTreeMap::keys)
+        .cloned()
+        .partition(|behaviour| seen.iter().any(|counts| counts.get(behaviour).copied().is_some_and(always)));
+    lab.group = groups(&fleeting, steady.union(&noise).cloned().collect(), &baselines);
+    for (counts, runs) in seen.iter_mut().zip(&baselines) {
+        counts.retain(|behaviour, _| !lab.group.covers(behaviour));
+        for shared in lab.group.names() {
+            let n = runs.iter().filter(|run| lab.group.shows(run, shared)).count();
+            if n > 0 {
+                counts.insert(shared.clone(), u8::try_from(n).expect("few repeats"));
+            }
+        }
+    }
+    let behaviours: BTreeSet<&Behaviour> = seen.iter().flat_map(BTreeMap::keys).collect();
 
     // Nothing switchable explains these, so say that they happened and blame nobody.
     let mut findings: Vec<Finding> = noise
         .iter()
-        .filter(|behaviour| is_reportable(behaviour))
         .map(|behaviour| Finding {
             behaviour: behaviour.clone(),
             verdict: Verdict::Inconclusive { reason: "it also happens with every package switched off".into() },
@@ -105,66 +152,104 @@ pub fn investigate(runner: &dyn Runner, project: &Project, all: &Factors, token:
         .collect();
 
     // One search run can answer for several behaviours, but never confirms any.
-    let mut searched = BTreeMap::from([(all.clone(), baseline[0].clone())]);
-    if let Some(runs) = &plain {
-        searched.insert(packages.clone(), runs[0].clone());
-    }
+    let mut searched: BTreeMap<Factors, RunResult> =
+        everything.iter().cloned().zip(baselines.iter().map(|runs| runs[0].clone())).collect();
     for behaviour in behaviours {
-        let count = |seen: &BTreeMap<Behaviour, u8>| seen.get(behaviour).copied().unwrap_or(0);
-        let (n_all, n_plain) = (count(&seen_all), seen_plain.as_ref().map(count));
-        let counts = [Some(n_all), n_plain];
-        let always = |n: u8| usize::from(n) == REPEATS;
+        let counts: Vec<u8> = seen.iter().map(|counts| counts.get(behaviour).copied().unwrap_or(0)).collect();
         let finding = |verdict| Finding { behaviour: behaviour.clone(), verdict, rewritten: BTreeSet::new() };
-        if !counts.into_iter().flatten().any(always) {
-            findings.push(finding(Verdict::Intermittent { seen: n_all.max(n_plain.unwrap_or(0)) }));
+        if !counts.iter().copied().any(always) {
+            findings.push(finding(Verdict::Intermittent { seen: counts.into_iter().max().unwrap_or(0) }));
             continue;
         }
-        if counts.into_iter().flatten().any(|n| n != 0 && !always(n)) {
-            let (n_plain, envs) = (n_plain.unwrap_or(0), envs.join(", "));
+        if counts.iter().any(|&n| n != 0 && !always(n)) {
             findings.push(finding(Verdict::Inconclusive {
-                reason: format!("it was seen in {n_all}/{REPEATS} runs with {envs} set, and {n_plain}/{REPEATS} without"),
+                reason: format!(
+                    "it was seen in {}/{REPEATS} runs with {} set, and {}/{REPEATS} without",
+                    counts[0],
+                    describe(&places[0]),
+                    counts[1]
+                ),
             }));
             continue;
         }
 
         let mut present = |set: &Factors| {
             if !searched.contains_key(set) {
-                searched.insert(set.clone(), runner.run(&lab.spec(set))?);
+                searched.insert(set.clone(), runner.run(&lab.spec(Stage::Search, set))?);
             }
             let run = &searched[set];
-            Ok(run.completed && run.behaviours.contains(behaviour))
+            Ok(run.completed && lab.group.shows(run, behaviour))
         };
-        // One package can hide behind another that does the same thing, so search
-        // every environment in which the behaviour was seen.
-        let mut starts = Vec::new();
-        if always(n_all) {
-            starts.push(all);
-        }
-        if n_plain.is_some_and(always) {
-            starts.push(&packages);
-        }
-        let Some(mut causes) = cause_sets(&starts, &mut present)? else {
+        let Some(causes) = find_causes(&packages, &places, &counts, &mut present)? else {
             findings.push(finding(Verdict::Inconclusive { reason: "there are too many separate causes to list them all".into() }));
             continue;
         };
-        for cause in &mut causes {
-            for env in &envs {
-                let mut with_env = cause.clone();
-                if with_env.insert(Factor::Env(env.clone())) && !present(&with_env)? {
-                    cause.insert(Factor::EnvUnset(env.clone()));
-                }
-            }
-        }
-        let verdict = lab.confirm(behaviour, &starts, causes, exit_code)?;
-        let rewritten = lab.rewritten(&verdict);
+        let active: Vec<bool> = counts.iter().copied().map(always).collect();
+        let verdict = lab.confirm(behaviour, &packages, &places, &active, &causes, exit_code)?;
+        let rewritten = if matches!(verdict, Verdict::Proven { .. }) { lab.rewritten(&places, &causes) } else { BTreeSet::new() };
         findings.push(Finding { behaviour: behaviour.clone(), verdict, rewritten });
     }
     Ok(findings)
 }
 
+/// Searches each surrounding where the behaviour was seen on its own. One search over
+/// packages and variables together can mistake "only outside CI" for the whole answer.
+fn find_causes(
+    packages: &Factors,
+    places: &[Factors],
+    counts: &[u8],
+    present: &mut dyn FnMut(&Factors) -> anyhow::Result<bool>,
+) -> anyhow::Result<Option<Vec<Cause>>> {
+    let mut found: Vec<Vec<Factors>> = Vec::new();
+    for (place, &count) in places.iter().zip(counts) {
+        if count == 0 {
+            found.push(Vec::new());
+            continue;
+        }
+        let Some(causes) = cause_sets(&[packages], &mut |set| present(&(set | place)))? else { return Ok(None) };
+        found.push(causes);
+    }
+    let distinct: BTreeSet<&Factors> = found.iter().flatten().collect();
+    let mut causes = Vec::new();
+    for cause in distinct {
+        let mut applies = Vec::new();
+        for (place, found) in places.iter().zip(&found) {
+            // A smaller cause here means that this one has a member too many.
+            let smaller = found.iter().any(|other| other != cause && other.is_subset(cause));
+            applies.push(found.contains(cause) || (!smaller && present(&(cause | place))?));
+        }
+        causes.push(Cause { packages: cause.clone(), applies });
+    }
+    Ok(Some(causes))
+}
+
+impl Cause {
+    /// Adds the variables that must be set or unset for this cause to act.
+    fn with_conditions(&self, places: &[Factors]) -> Factors {
+        let mut factors = self.packages.clone();
+        if let ([true, false], [set, _]) = (&self.applies[..], places) {
+            factors.extend(set.iter().cloned());
+        }
+        if let ([false, true], [set, _]) = (&self.applies[..], places) {
+            factors.extend(set.iter().filter_map(|factor| match factor {
+                Factor::Env(name) => Some(Factor::EnvUnset(name.clone())),
+                Factor::Package(_) | Factor::EnvUnset(_) => None,
+            }));
+        }
+        factors
+    }
+}
+
+fn problem(run: &RunResult) -> &str {
+    run.problem.as_deref().unwrap_or("it stopped early")
+}
+
 fn check_baseline(runs: &[RunResult]) -> anyhow::Result<Option<i32>> {
+    if let Some(run) = runs.iter().find(|run| !run.completed) {
+        bail!("the install did not finish: {}", problem(run));
+    }
     let exit_code = runs[0].exit_code;
-    if runs.iter().any(|run| !run.completed || run.exit_code != exit_code) {
+    if runs.iter().any(|run| run.exit_code != exit_code) {
         bail!("this project has no stable baseline: identical runs finished differently");
     }
     if exit_code != Some(0) {
@@ -173,7 +258,7 @@ fn check_baseline(runs: &[RunResult]) -> anyhow::Result<Option<i32>> {
         let seen = if seen.is_empty() { "nothing reportable".into() } else { seen.into_iter().collect::<Vec<_>>().join(", ") };
         bail!(
             "this project fails before anything is changed, so a missing behaviour would prove nothing. \
-             A script may need a real download, which the fake internet cannot supply; try --allow-downloads. Seen, but not explained: {seen}"
+             A script may need a real download, which the fake internet only has with --allow-downloads. Seen, but not explained: {seen}"
         );
     }
     Ok(exit_code)
@@ -183,72 +268,99 @@ struct Lab<'a> {
     runner: &'a dyn Runner,
     project: &'a Project,
     all: &'a Factors,
-    token: &'a str,
+    secrets: &'a Secrets,
+    group: Group,
     confirmations: BTreeMap<Factors, Vec<RunResult>>,
 }
 
 impl Lab<'_> {
-    fn spec(&self, enabled: &Factors) -> RunSpec {
+    fn spec(&self, stage: Stage, enabled: &Factors) -> RunSpec {
         RunSpec {
+            stage,
             project: self.project.clone(),
             all: self.all.clone(),
             enabled: enabled.clone(),
-            token: self.token.to_owned(),
+            secrets: self.secrets.clone(),
         }
     }
 
-    fn repeat(&self, enabled: &Factors) -> anyhow::Result<Vec<RunResult>> {
-        run_all(self.runner, &vec![self.spec(enabled); REPEATS])
+    /// Runs each set five times, taking turns, and returns the runs of each set.
+    fn repeat(&self, stage: Stage, sets: &[Factors]) -> anyhow::Result<Vec<Vec<RunResult>>> {
+        let specs: Vec<_> = (0..REPEATS).flat_map(|_| sets.iter().map(|set| self.spec(stage, set))).collect();
+        let mut runs = vec![Vec::new(); sets.len()];
+        for (n, run) in run_all(self.runner, &specs)?.into_iter().enumerate() {
+            runs[n % sets.len()].push(run);
+        }
+        Ok(runs)
     }
 
     fn confirm(
         &mut self,
         behaviour: &Behaviour,
-        starts: &[&Factors],
-        causes: Vec<Factors>,
+        packages: &Factors,
+        places: &[Factors],
+        active: &[bool],
+        causes: &[Cause],
         exit_code: Option<i32>,
     ) -> anyhow::Result<Verdict> {
-        for cause in &causes {
-            let active = run_enabled(cause);
-            if let Some(reason) = self.expect(behaviour, &active, true, exit_code)? {
-                return Ok(Verdict::Inconclusive { reason });
-            }
-            for member in cause {
-                if let Some(reason) = self.expect(behaviour, &without(cause, member), false, exit_code)? {
-                    return Ok(Verdict::Inconclusive { reason });
+        let mut predictions: Vec<(Factors, bool)> = Vec::new();
+        for (n, place) in places.iter().enumerate() {
+            for cause in causes {
+                if cause.applies[n] {
+                    predictions.push((&cause.packages | place, true));
+                    for member in &cause.packages {
+                        predictions.push((&without(&cause.packages, member) | place, false));
+                    }
+                } else if !causes.iter().any(|other| other.applies[n] && other.packages.is_subset(&cause.packages)) {
+                    predictions.push((&cause.packages | place, false));
                 }
             }
+            if active[n] {
+                // The surroundings stay as they are: changing them too could hide another cause.
+                let mut rest = packages.clone();
+                rest.retain(|factor| !causes.iter().any(|cause| cause.applies[n] && cause.packages.contains(factor)));
+                predictions.push((&rest | place, false));
+            }
         }
-        for start in starts {
-            let mut without_any = (*start).clone();
-            without_any.retain(|factor| !causes.iter().any(|cause| cause.contains(factor)));
-            if let Some(reason) = self.expect(behaviour, &without_any, false, exit_code)? {
+        let mut wanted: Vec<Factors> = Vec::new();
+        for (set, _) in &predictions {
+            if !self.confirmations.contains_key(set) && !wanted.contains(set) {
+                wanted.push(set.clone());
+            }
+        }
+        let runs = self.repeat(Stage::Confirm, &wanted)?;
+        self.confirmations.extend(wanted.into_iter().zip(runs));
+        for (set, expected) in &predictions {
+            if let Some(reason) = self.contradiction(behaviour, set, *expected, exit_code) {
                 return Ok(Verdict::Inconclusive { reason });
             }
         }
-        Ok(Verdict::Proven { causes })
+        Ok(Verdict::Proven { causes: causes.iter().map(|cause| cause.with_conditions(places)).collect() })
     }
 
     /// Finds cause members that only did what another member's changes told them to.
-    fn rewritten(&self, verdict: &Verdict) -> BTreeSet<String> {
-        let Verdict::Proven { causes } = verdict else { return BTreeSet::new() };
+    fn rewritten(&self, places: &[Factors], causes: &[Cause]) -> BTreeSet<String> {
         let mut found = BTreeSet::new();
-        for cause in causes {
-            for member in cause {
+        for (cause, (n, place)) in causes.iter().flat_map(|cause| places.iter().enumerate().map(move |place| (cause, place))) {
+            let Some(together) = self.confirmations.get(&(&cause.packages | place)).filter(|_| cause.applies[n]) else { continue };
+            for member in &cause.packages {
                 let Factor::Package(location) = member else { continue };
-                let folder = format!("/work/node_modules/{location}/");
-                // With its own scripts off, any change to its files came from elsewhere.
-                let changed = self.confirmations.get(&without(cause, member)).is_some_and(|runs| {
-                    runs.iter().all(|run| {
-                        run.behaviours.iter().any(|behaviour| match behaviour {
-                            Behaviour::Write(path) | Behaviour::Delete(path) => {
-                                path.strip_prefix(&folder).is_some_and(|rest| !rest.starts_with("node_modules/"))
-                            }
-                            _ => false,
-                        })
-                    })
-                });
-                if changed {
+                // With its own scripts off, any change here came from the others.
+                let Some(others) = self.confirmations.get(&(&without(&cause.packages, member) | place)) else { continue };
+                let folder = format!("/work/node_modules/{location}");
+                let replaced = |behaviour: &Behaviour| match behaviour {
+                    Behaviour::Write(path) | Behaviour::Delete(path) | Behaviour::Tamper(path) => path
+                        .strip_prefix(&folder)
+                        .is_some_and(|rest| rest.is_empty() || (rest.starts_with('/') && !rest.starts_with("/node_modules/"))),
+                    _ => false,
+                };
+                // It may also have loaded a changed file from a package they share.
+                let loaded = |behaviour: &Behaviour, alone: &RunResult| {
+                    let Behaviour::Tamper(path) = behaviour else { return false };
+                    let read = Behaviour::Read(path.clone());
+                    !alone.behaviours.contains(&read) && together.iter().all(|run| run.behaviours.contains(&read))
+                };
+                if others.iter().all(|run| run.behaviours.iter().any(|b| replaced(b) || loaded(b, run))) {
                     found.insert(location.clone());
                 }
             }
@@ -257,56 +369,39 @@ impl Lab<'_> {
     }
 
     /// Returns why the prediction failed, or `None` if all five fresh runs agreed.
-    fn expect(
-        &mut self,
-        behaviour: &Behaviour,
-        enabled: &Factors,
-        present: bool,
-        exit_code: Option<i32>,
-    ) -> anyhow::Result<Option<String>> {
-        if !self.confirmations.contains_key(enabled) {
-            let runs = self.repeat(enabled)?;
-            self.confirmations.insert(enabled.clone(), runs);
-        }
+    fn contradiction(&self, behaviour: &Behaviour, enabled: &Factors, present: bool, exit_code: Option<i32>) -> Option<String> {
         let runs = &self.confirmations[enabled];
         let set = if enabled.is_empty() { "everything switched off".into() } else { format!("only {} enabled", describe(enabled)) };
         // A run that broke proves nothing by staying silent.
         if runs.iter().any(|run| !run.completed || (!present && run.exit_code != exit_code)) {
-            return Ok(Some(format!("with {set}, the install did not finish normally")));
+            return Some(format!("with {set}, the install did not finish normally"));
         }
-        let seen = runs.iter().filter(|run| run.behaviours.contains(behaviour)).count();
+        let seen = runs.iter().filter(|run| self.group.shows(run, behaviour)).count();
         let expected = if present { REPEATS } else { 0 };
-        Ok((seen != expected)
-            .then(|| format!("with {set}, it was seen in {seen}/{REPEATS} runs, not {expected}/{REPEATS}")))
+        (seen != expected).then(|| format!("with {set}, it was seen in {seen}/{REPEATS} runs, not {expected}/{REPEATS}"))
     }
 }
 
-/// What to switch on to test a cause with one member missing.
-fn without(cause: &Factors, member: &Factor) -> Factors {
-    let mut rest = run_enabled(cause);
-    match member {
-        Factor::Package(_) | Factor::Env(_) => {
-            rest.remove(member);
-        }
-        // Removing an "unset" condition means setting that variable.
-        Factor::EnvUnset(name) => {
-            rest.insert(Factor::Env(name.clone()));
-        }
-    }
-    rest
+fn without(factors: &Factors, member: &Factor) -> Factors {
+    factors.iter().filter(|factor| *factor != member).cloned().collect()
 }
 
-fn run_enabled(cause: &Factors) -> Factors {
+/// The factors to switch on to see a cause act.
+pub fn run_enabled(cause: &Factors) -> Factors {
     cause.iter().filter(|f| !matches!(f, Factor::EnvUnset(_))).cloned().collect()
 }
 
 fn describe(factors: &Factors) -> String {
-    let names: Vec<_> = factors
+    let mut names: Vec<_> = factors
         .iter()
         .map(|factor| match factor {
-            Factor::Package(name) | Factor::Env(name) | Factor::EnvUnset(name) => name.as_str(),
+            Factor::Package(name) | Factor::Env(name) | Factor::EnvUnset(name) => name.clone(),
         })
         .collect();
+    if names.len() > MAX_NAMED + 1 {
+        let more = names.split_off(MAX_NAMED).len();
+        names.push(format!("{more} more"));
+    }
     names.join(", ")
 }
 
@@ -352,7 +447,7 @@ mod tests {
 
     fn check(script: impl Fn(&Factors, usize) -> RunResult + Sync) -> anyhow::Result<Vec<Finding>> {
         let all = (0..8).map(p).collect();
-        investigate(&FakeRunner { script, counts: Mutex::default() }, &Project::Folder(".".into()), &all, "T")
+        investigate(&FakeRunner { script, counts: Mutex::default() }, &Project::Folder(".".into()), &all, &Secrets::from_seed(1, 0))
     }
 
     fn verdict(script: impl Fn(&Factors, usize) -> RunResult + Sync) -> Verdict {
@@ -407,7 +502,7 @@ mod tests {
     fn too_many_causes_name_nobody() {
         let all = (0..12).map(p).collect();
         let runner = FakeRunner { script: |on: &Factors, _| done(0, !on.is_empty()), counts: Mutex::default() };
-        let findings = investigate(&runner, &Project::Folder(".".into()), &all, "T").unwrap();
+        let findings = investigate(&runner, &Project::Folder(".".into()), &all, &Secrets::from_seed(1, 0)).unwrap();
         assert!(matches!(findings[0].verdict, Verdict::Inconclusive { .. }), "{findings:?}");
     }
 
@@ -487,7 +582,7 @@ mod tests {
             &FakeRunner { script: |on: &Factors, _| done(0, on.contains(&p(2)) && on.contains(&ci)), counts: Mutex::default() },
             &Project::Folder(".".into()),
             &all,
-            "T",
+            &Secrets::from_seed(1, 0),
         )
         .unwrap();
         assert_eq!(ci_only.len(), 1);
@@ -497,7 +592,7 @@ mod tests {
             &FakeRunner { script: |on: &Factors, _| done(0, on.contains(&p(4)) && !on.contains(&ci)), counts: Mutex::default() },
             &Project::Folder(".".into()),
             &all,
-            "T",
+            &Secrets::from_seed(1, 0),
         )
         .unwrap();
         assert_eq!(non_ci.len(), 1);
@@ -507,7 +602,7 @@ mod tests {
             &FakeRunner { script: |on: &Factors, _| done(0, on.contains(&p(1))), counts: Mutex::default() },
             &Project::Folder(".".into()),
             &all,
-            "T",
+            &Secrets::from_seed(1, 0),
         )
         .unwrap();
         assert_eq!(always.len(), 1);
@@ -519,7 +614,7 @@ mod tests {
         let all = (0..6).map(p).chain([ci.clone()]).collect();
         let script = |on: &Factors, nth| done(0, script(on, on.contains(&ci), nth));
         let runner = FakeRunner { script, counts: Mutex::default() };
-        investigate(&runner, &Project::Folder(".".into()), &all, "T").unwrap().remove(0).verdict
+        investigate(&runner, &Project::Folder(".".into()), &all, &Secrets::from_seed(1, 0)).unwrap().remove(0).verdict
     }
 
     #[test]
@@ -556,11 +651,101 @@ mod tests {
             &FakeRunner { script: |on: &Factors, nth| done(0, on.len() == 4 && !on.contains(&ci) && nth < 3), counts: Mutex::default() },
             &Project::Folder(".".into()),
             &all,
-            "T",
+            &Secrets::from_seed(1, 0),
         )
         .unwrap();
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].verdict, Verdict::Intermittent { seen: 3 });
+    }
+
+    fn numbered(n: &str) -> RunSpec {
+        RunSpec {
+            stage: Stage::Baseline,
+            project: Project::Folder(".".into()),
+            all: Factors::new(),
+            enabled: Factors::from([Factor::Package(n.into())]),
+            secrets: Secrets::from_seed(1, 0),
+        }
+    }
+
+    #[test]
+    fn a_run_that_cannot_start_stops_the_rest() {
+        struct Broken(AtomicUsize);
+        impl Runner for Broken {
+            fn run(&self, _: &RunSpec) -> anyhow::Result<RunResult> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                bail!("docker went away")
+            }
+        }
+        let broken = Broken(AtomicUsize::new(0));
+        assert!(run_all(&broken, &vec![numbered("1"); 50]).is_err());
+        assert!(broken.0.into_inner() <= MAX_PARALLEL);
+    }
+
+    #[test]
+    fn a_partner_needed_only_in_ci_is_found() {
+        // Alone outside CI, but only with p2 in CI.
+        let Verdict::Proven { mut causes } = with_ci(|on, ci, _| on.contains(&p(1)) && (!ci || on.contains(&p(2)))) else {
+            panic!("not proven");
+        };
+        causes.sort();
+        let expected = [Factors::from([p(1), p(2), Factor::Env("CI".into())]), Factors::from([p(1), Factor::EnvUnset("CI".into())])];
+        assert_eq!(causes, expected);
+    }
+
+    #[test]
+    fn a_cause_the_search_missed_in_ci_is_not_cleared() {
+        // The search tries each set once, and p2 stays quiet that one time.
+        let verdict = with_ci(|on, ci, nth| ci && (on.contains(&p(1)) || (on.contains(&p(2)) && nth > 0)));
+        assert!(matches!(verdict, Verdict::Inconclusive { .. }), "{verdict:?}");
+    }
+
+    #[test]
+    fn behaviour_of_ci_itself_is_never_proven() {
+        let verdict = with_ci(|_, ci, _| ci);
+        assert_eq!(verdict, Verdict::Inconclusive { reason: "it also happens with every package switched off".into() });
+    }
+
+    #[test]
+    fn names_that_change_every_run_still_have_a_cause() {
+        let runs = AtomicUsize::new(0);
+        let random = |on: &Factors, _| {
+            let n = runs.fetch_add(1, Ordering::SeqCst);
+            let mut result = done(0, on.contains(&p(1)));
+            if on.contains(&p(3)) {
+                result.behaviours.insert(Behaviour::Connect(format!("r{n}.evil.test")));
+            }
+            result
+        };
+        let findings = check(random).unwrap();
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert_eq!(findings[0].behaviour, Behaviour::Connect("*.evil.test".into()));
+        assert_eq!(findings[0].verdict, Verdict::Proven { causes: vec![Factors::from([p(3)])] });
+    }
+
+    #[test]
+    fn a_package_that_loads_a_changed_file_is_marked() {
+        let shared = "/work/node_modules/lib/index.js";
+        let run = |on: &Factors, _| {
+            let mut result = done(0, on.contains(&p(1)) && on.contains(&p(2)));
+            if on.contains(&p(1)) {
+                result.behaviours.insert(Behaviour::Tamper(shared.into()));
+            }
+            if on.contains(&p(2)) {
+                result.behaviours.insert(Behaviour::Read(shared.into()));
+            }
+            result
+        };
+        let findings = check(run).unwrap();
+        let contacted = findings.iter().find(|f| f.behaviour == contact()).unwrap();
+        assert_eq!(contacted.rewritten, BTreeSet::from(["p2".to_owned()]));
+    }
+
+    #[test]
+    fn long_lists_are_cut_short() {
+        let set = |n| (0..n).map(p).collect();
+        assert_eq!(describe(&set(4)), "p0, p1, p2, p3");
+        assert_eq!(describe(&set(6)), "p0, p1, p2, 3 more");
     }
 
     #[test]
@@ -572,11 +757,12 @@ mod tests {
                 self.1.fetch_max(now, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(20));
                 self.0.fetch_sub(1, Ordering::SeqCst);
-                Ok(done(spec.token.parse()?, false))
+                let Some(Factor::Package(n)) = spec.enabled.first() else { bail!("no number") };
+                Ok(done(n.parse()?, false))
             }
         }
         let specs: Vec<_> = (0..10)
-            .map(|n| RunSpec { project: Project::Folder(".".into()), all: Factors::new(), enabled: Factors::new(), token: n.to_string() })
+            .map(|n| numbered(&n.to_string()))
             .collect();
         let busy = Busy(AtomicUsize::new(0), AtomicUsize::new(0));
         let codes: Vec<_> = run_all(&busy, &specs).unwrap().iter().map(|r| r.exit_code.unwrap()).collect();

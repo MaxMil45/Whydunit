@@ -4,6 +4,7 @@
 //! shares that network, so the code under test can reach nothing else.
 
 use crate::{
+    image,
     model::{Behaviour, Factor, Project, RunResult, RunSpec, Runner},
     policy::normalise,
     strace::parse_traces,
@@ -16,13 +17,12 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     thread::sleep,
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
 
-pub const IMAGE: &str = "whydunit-runner:2";
 const SINK_START_LIMIT: Duration = Duration::from_secs(30);
 const DOWNLOADS: &str = "downloads";
 const FETCH_LIMIT: Duration = Duration::from_secs(600);
@@ -30,6 +30,26 @@ const FETCH_LIMIT: Duration = Duration::from_secs(600);
 const PROJECT_FILES: [&str; 2] = ["package.json", "package-lock.json"];
 const MAX_EVIDENCE_FILE: u64 = 64 * 1024 * 1024;
 const POLL: Duration = Duration::from_millis(50);
+/// Docker sometimes fails for a moment, which should not waste an hour of experiments.
+const ATTEMPTS: usize = 3;
+/// What the tracer needs to run the install as another user, and to read what it leaves.
+const TRACER_POWERS: [&str; 6] = ["SETUID", "SETGID", "SYS_PTRACE", "DAC_OVERRIDE", "CHOWN", "FOWNER"];
+/// Containers that use the real internet must not trust the fake one's certificates.
+const REAL_INTERNET: [&str; 6] = ["--cap-drop", "ALL", "--user", "node", "-e", "NODE_EXTRA_CA_CERTS="];
+
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Makes all work end soon with an error, so that containers are still cleaned up.
+pub fn stop() {
+    STOPPED.store(true, Ordering::Relaxed);
+}
+
+pub fn check_not_stopped() -> anyhow::Result<()> {
+    if STOPPED.load(Ordering::Relaxed) {
+        bail!("stopped");
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 pub struct DockerUnavailable;
@@ -65,6 +85,17 @@ struct Exit {
     exit_code: i32,
 }
 
+/// Differences on disk between the start and end of a run, however they were made.
+#[derive(Deserialize)]
+struct Changes {
+    written: Vec<String>,
+    deleted: Vec<String>,
+    /// Fake secrets that were given a second name, which allows reading them unseen.
+    linked: Vec<String>,
+    /// Files inside the project that no install script owns.
+    altered: Vec<String>,
+}
+
 impl DockerRunner {
     pub fn new(timeout: Duration) -> anyhow::Result<Self> {
         Self::with_program(Path::new("docker"), timeout)
@@ -82,8 +113,14 @@ impl DockerRunner {
         if !answers(&["version", "--format", "{{.Server.Version}}"]) {
             return Err(DockerUnavailable.into());
         }
-        if !answers(&["image", "inspect", IMAGE]) {
-            bail!("The runner image is missing. Build it with: docker build -t {IMAGE} docker");
+        if !answers(&["image", "inspect", image::tag()]) {
+            eprintln!("Building the container image. This happens once and takes a few minutes...");
+            let folder = tempfile::tempdir()?;
+            image::write_to(folder.path())?;
+            let built = Command::new(program).args(["build", "--quiet", "--tag", image::tag(), path(folder.path())?]).output()?;
+            if !built.status.success() {
+                bail!("the container image could not be built:\n{}", String::from_utf8_lossy(&built.stderr).trim());
+            }
         }
         // Interrupted sessions leave containers that stop themselves; clear old ones.
         answers(&["container", "prune", "--force", "--filter", "label=whydunit=1", "--filter", "until=10m"]);
@@ -126,8 +163,7 @@ impl DockerRunner {
                 bail!("{} has no {file}. Run `npm install --package-lock-only` there first.", folder.display());
             }
         }
-        let options = ["--cap-drop", "ALL", "--user", "node"];
-        let container = self.create(IMAGE, "fetch", &options, "/opt/whydunit/fetch.js", FETCH_LIMIT)?;
+        let container = self.create(image::tag(), "fetch", &REAL_INTERNET, "/opt/whydunit/fetch.js", FETCH_LIMIT)?;
         for file in PROJECT_FILES {
             self.docker(&["cp", path(&folder.join(file))?, &format!("{}:/input/{file}", container.name)])?;
         }
@@ -141,17 +177,18 @@ impl DockerRunner {
         }
         let packages = serde_json::from_slice(&logs.stdout).context("unexpected output from the download step")?;
         let image = format!("whydunit-project:{}", container.name);
-        self.docker(&["commit", "--change", "LABEL whydunit-project=1", &container.name, &image])?;
+        // The runs use the fake internet, so they must trust its certificates again.
+        let trust = "ENV NODE_EXTRA_CA_CERTS=/opt/whydunit/ca/ca.pem";
+        self.docker(&["commit", "--change", "LABEL whydunit-project=1", "--change", trust, &container.name, &image])?;
         Ok(Fetched { runner: self, image, packages })
     }
 
     /// Fetches public files once, so that every later run is given the same copy.
-    /// Returns the addresses that answered. No headers or bodies are passed on.
-    pub fn download(&self, wanted: &BTreeSet<String>) -> anyhow::Result<BTreeSet<String>> {
+    /// No headers or bodies are passed on.
+    pub fn download(&self, wanted: &BTreeSet<String>) -> anyhow::Result<Downloaded> {
         let store = self.settings.path().join(DOWNLOADS);
         let batch = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
-        let options = ["--cap-drop", "ALL", "--user", "node"];
-        let container = self.create(IMAGE, "download", &options, "/opt/whydunit/download.js", FETCH_LIMIT)?;
+        let container = self.create(image::tag(), "download", &REAL_INTERNET, "/opt/whydunit/download.js", FETCH_LIMIT)?;
         let folder = tempfile::tempdir()?;
         let list = folder.path().join("urls.json");
         fs::write(&list, serde_json::to_vec(wanted)?)?;
@@ -160,11 +197,68 @@ impl DockerRunner {
         if !container.finishes_within(FETCH_LIMIT)? {
             bail!("a download took too long");
         }
-        self.docker(&["cp", &format!("{}:/out", container.name), path(&store.join(&batch))?])?;
+        self.docker(&["cp", &format!("{}:/files", container.name), path(&store.join(&batch))?])?;
         let index = fs::read(store.join(&batch).join("index.json")).context("the download step failed")?;
         let answered: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&index)?;
-        Ok(answered.into_keys().collect())
+        let failed = serde_json::from_slice(&fs::read(store.join(&batch).join("failed.json"))?)?;
+        Ok(Downloaded { answered: answered.into_keys().collect(), failed })
     }
+
+    fn run_once(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
+        let resolv = format!("{}:/etc/resolv.conf:ro", path(&self.settings.path().join("resolv.conf"))?);
+        let downloads = format!("{}:/downloads:ro", path(&self.settings.path().join(DOWNLOADS))?);
+        let options = [
+            "--network", "none", "-v", &resolv, "-v", &downloads, "--cap-drop", "ALL", "--cap-add", "NET_BIND_SERVICE",
+            // The downloads may belong to another user on the computer they came from.
+            "--cap-add", "DAC_OVERRIDE",
+        ];
+        let sink = self.create(image::tag(), "sink", &options, "/opt/whydunit/sink.js", self.timeout)?;
+        sink.start()?;
+        let deadline = Instant::now() + SINK_START_LIMIT;
+        while !sink.sink_events()?.iter().any(|event| matches!(event, SinkEvent::Ready)) {
+            if Instant::now() >= deadline {
+                bail!("the fake internet did not start");
+            }
+            sleep(POLL);
+        }
+
+        let network = format!("container:{}", sink.name);
+        let mut options = vec!["--network", &network, "-v", &resolv, "--user", "root", "--cap-drop", "ALL"];
+        options.extend(TRACER_POWERS.iter().flat_map(|power| ["--cap-add", power]));
+        let image = match &spec.project {
+            Project::Folder(_) => image::tag(),
+            Project::Image(name) => name,
+        };
+        let target = self.create(image, "target", &options, "/opt/whydunit/entry.js", self.timeout)?;
+        let folder = tempfile::tempdir()?;
+        let config = folder.path().join("run.json");
+        fs::write(&config, run_config(spec).to_string())?;
+        self.docker(&["cp", path(&config)?, &format!("{}:/input/run.json", target.name)])?;
+        if let Project::Folder(tree) = &spec.project {
+            self.docker(&["cp", path(tree)?, &format!("{}:/input/tree", target.name)])?;
+        }
+        target.start()?;
+        if !target.finishes_within(self.timeout)? {
+            let problem = Some(format!("it was still running after {} seconds", self.timeout.as_secs()));
+            return Ok(RunResult { problem, ..Default::default() });
+        }
+
+        let output = folder.path().join("out");
+        self.docker(&["cp", &format!("{}:/out", target.name), path(&output)?])?;
+        let events = sink.sink_events()?;
+        if self.docker(&["inspect", "--format", "{{.State.Running}}", &sink.name])?.trim() != "true" {
+            // Only the code under test talks to it, so this is its doing and may happen again.
+            return Ok(RunResult { problem: Some("it brought down the fake internet".into()), ..Default::default() });
+        }
+        collect(&output, events)
+    }
+}
+
+/// What came of the addresses that an install asked for.
+pub struct Downloaded {
+    pub answered: BTreeSet<String>,
+    /// Why each of the others was not fetched.
+    pub failed: BTreeMap<String, String>,
 }
 
 /// A package that runs code when it is installed.
@@ -222,6 +316,11 @@ impl Container<'_> {
             .stderr(Stdio::null())
             .spawn()?;
         loop {
+            if check_not_stopped().is_err() {
+                wait.kill()?;
+                wait.wait()?;
+                bail!("stopped");
+            }
             if let Some(status) = wait.try_wait()? {
                 if !status.success() {
                     bail!("lost contact with container {}", self.name);
@@ -246,45 +345,14 @@ impl Drop for Container<'_> {
 
 impl Runner for DockerRunner {
     fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
-        let resolv = format!("{}:/etc/resolv.conf:ro", path(&self.settings.path().join("resolv.conf"))?);
-        let downloads = format!("{}:/downloads:ro", path(&self.settings.path().join(DOWNLOADS))?);
-        let options = ["--network", "none", "-v", &resolv, "-v", &downloads];
-        let sink = self.create(IMAGE, "sink", &options, "/opt/whydunit/sink.js", self.timeout)?;
-        sink.start()?;
-        let deadline = Instant::now() + SINK_START_LIMIT;
-        while !sink.sink_events()?.iter().any(|event| matches!(event, SinkEvent::Ready)) {
-            if Instant::now() >= deadline {
-                bail!("the fake internet did not start");
+        let mut attempt = 1;
+        loop {
+            check_not_stopped()?;
+            match self.run_once(spec) {
+                Err(_) if attempt < ATTEMPTS && !STOPPED.load(Ordering::Relaxed) => attempt += 1,
+                result => return result,
             }
-            sleep(POLL);
         }
-
-        let network = format!("container:{}", sink.name);
-        let options = ["--network", &network, "-v", &resolv, "--cap-drop", "ALL", "--user", "node"];
-        let image = match &spec.project {
-            Project::Folder(_) => IMAGE,
-            Project::Image(name) => name,
-        };
-        let target = self.create(image, "target", &options, "/opt/whydunit/entry.js", self.timeout)?;
-        let folder = tempfile::tempdir()?;
-        let config = folder.path().join("run.json");
-        fs::write(&config, run_config(spec).to_string())?;
-        self.docker(&["cp", path(&config)?, &format!("{}:/input/run.json", target.name)])?;
-        if let Project::Folder(tree) = &spec.project {
-            self.docker(&["cp", path(tree)?, &format!("{}:/input/tree", target.name)])?;
-        }
-        target.start()?;
-        if !target.finishes_within(self.timeout)? {
-            return Ok(RunResult::default());
-        }
-
-        let output = folder.path().join("out");
-        self.docker(&["cp", &format!("{}:/out", target.name), path(&output)?])?;
-        let events = sink.sink_events()?;
-        if self.docker(&["inspect", "--format", "{{.State.Running}}", &sink.name])?.trim() != "true" {
-            bail!("the fake internet stopped during the run");
-        }
-        collect(&output, events)
     }
 }
 
@@ -293,30 +361,33 @@ fn path(path: &Path) -> anyhow::Result<&str> {
 }
 
 fn run_config(spec: &RunSpec) -> serde_json::Value {
-    let disabled: Vec<_> = spec
-        .all
-        .difference(&spec.enabled)
-        .filter_map(|factor| match factor {
-            Factor::Package(name) => Some(name),
-            Factor::Env(_) | Factor::EnvUnset(_) => None,
-        })
-        .collect();
-    let env: BTreeMap<_, _> = spec
-        .enabled
-        .iter()
-        .filter_map(|factor| match factor {
-            Factor::Env(name) => Some((name, "true")),
-            Factor::Package(_) | Factor::EnvUnset(_) => None,
-        })
-        .collect();
-    serde_json::json!({ "disabled_packages": disabled, "env": env, "token": spec.token })
+    let locations = |factors: &mut dyn Iterator<Item = &Factor>| -> Vec<String> {
+        factors
+            .filter_map(|factor| match factor {
+                Factor::Package(location) => Some(location.clone()),
+                Factor::Env(_) | Factor::EnvUnset(_) => None,
+            })
+            .collect()
+    };
+    let mut env = spec.secrets.environment();
+    env.extend(spec.enabled.iter().filter_map(|factor| match factor {
+        Factor::Env(name) => Some((name.as_str(), "true".to_owned())),
+        Factor::Package(_) | Factor::EnvUnset(_) => None,
+    }));
+    serde_json::json!({
+        "packages": locations(&mut spec.all.iter()),
+        "disabled": locations(&mut spec.all.difference(&spec.enabled)),
+        "env": env,
+        "files": spec.secrets.files(),
+    })
 }
 
-/// Reads the evidence. The code under test could write to this folder, so any
-/// sign of tampering leaves the run marked as not completed.
+/// Reads the evidence. Only the tracer can write to this folder, so anything missing or
+/// unexpected leaves the run marked as not completed.
 fn collect(output: &Path, events: Vec<SinkEvent>) -> anyhow::Result<RunResult> {
     let mut result = RunResult::default();
     let mut traces = BTreeMap::new();
+    let mut changes: Option<Changes> = None;
     let mut intact = true;
     for entry in fs::read_dir(output)? {
         let entry = entry?;
@@ -329,6 +400,8 @@ fn collect(output: &Path, events: Vec<SinkEvent>) -> anyhow::Result<RunResult> {
         if name == "exit.json" {
             let exit: Option<Exit> = serde_json::from_slice(&fs::read(entry.path())?).ok();
             result.exit_code = exit.map(|exit| exit.exit_code);
+        } else if name == "changes.json" {
+            changes = serde_json::from_slice(&fs::read(entry.path())?).ok();
         } else if let Some(pid) = name.strip_prefix("trace.").and_then(|pid| pid.parse().ok()) {
             traces.insert(pid, String::from_utf8_lossy(&fs::read(entry.path())?).into_owned());
         } else {
@@ -339,12 +412,20 @@ fn collect(output: &Path, events: Vec<SinkEvent>) -> anyhow::Result<RunResult> {
     let trace = parse_traces(&traces, "/work");
     result.uncaptured = trace.uncaptured;
     result.behaviours = trace.behaviours.into_iter().map(normalise).collect();
-    let touched_evidence = result.behaviours.iter().any(|behaviour| match behaviour {
-        Behaviour::Write(path) | Behaviour::Delete(path) => path == "/out" || path.starts_with("/out/"),
-        _ => false,
-    });
-    result.completed =
-        intact && !traces.is_empty() && !trace.missing && !touched_evidence && result.exit_code.is_some();
+    result.problem = if let Some(problem) = trace.problem {
+        Some(problem.to_owned())
+    } else if !intact || traces.is_empty() || changes.is_none() || result.exit_code.is_none() {
+        Some("part of its evidence is missing or too large".to_owned())
+    } else {
+        None
+    };
+    result.completed = result.problem.is_none();
+    if let Some(changes) = changes {
+        result.behaviours.extend(changes.written.into_iter().map(Behaviour::Write));
+        result.behaviours.extend(changes.deleted.into_iter().map(Behaviour::Delete));
+        result.behaviours.extend(changes.linked.into_iter().map(Behaviour::Read));
+        result.behaviours.extend(changes.altered.into_iter().map(Behaviour::Tamper));
+    }
 
     for event in events {
         match event {
@@ -354,7 +435,7 @@ fn collect(output: &Path, events: Vec<SinkEvent>) -> anyhow::Result<RunResult> {
                 result.behaviours.insert(normalise(Behaviour::Connect(host)));
             }
             SinkEvent::Http { host, method, url, request_b64 } => {
-                if method == "GET" {
+                if matches!(method.as_str(), "GET" | "HEAD") && !url.is_empty() {
                     result.downloads.insert(url);
                 }
                 result.payloads.entry(host.clone()).or_default().push(STANDARD.decode(request_b64)?);
@@ -368,6 +449,7 @@ fn collect(output: &Path, events: Vec<SinkEvent>) -> anyhow::Result<RunResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{model::Stage, secrets::Secrets};
 
     fn evidence(files: &[(&str, &str)]) -> TempDir {
         let folder = tempfile::tempdir().unwrap();
@@ -377,30 +459,81 @@ mod tests {
         folder
     }
 
-    fn completed(files: &[(&str, &str)]) -> bool {
-        collect(evidence(files).path(), Vec::new()).unwrap().completed
+    fn collected(files: &[(&str, &str)], events: Vec<SinkEvent>) -> RunResult {
+        collect(evidence(files).path(), events).unwrap()
     }
 
     const EXIT: (&str, &str) = ("exit.json", r#"{"exit_code":0}"#);
+    const UNCHANGED: (&str, &str) = ("changes.json", r#"{"written":[],"deleted":[],"linked":[],"altered":[]}"#);
 
     #[test]
     fn intact_evidence_completes_the_run() {
-        assert!(completed(&[EXIT, ("trace.7", "unlink(\"a\") = 0")]));
+        let result = collected(&[EXIT, UNCHANGED, ("trace.7", "unlink(\"a\") = 0")], Vec::new());
+        assert!(result.completed && result.problem.is_none());
     }
 
     #[test]
-    fn missing_or_altered_evidence_does_not() {
-        assert!(!completed(&[("trace.7", "")]));
-        assert!(!completed(&[EXIT]));
-        assert!(!completed(&[EXIT, ("trace.7", "vfork() = 8")]));
-        assert!(!completed(&[EXIT, ("trace.7", ""), ("trace.x", "")]));
-        assert!(!completed(&[EXIT, ("trace.7", "unlink(\"/out/trace.8\") = 0")]));
+    fn missing_or_damaged_evidence_does_not() {
+        for files in [
+            &[UNCHANGED, ("trace.7", "")][..],
+            &[EXIT, ("trace.7", "")],
+            &[EXIT, UNCHANGED],
+            &[EXIT, UNCHANGED, ("trace.7", "vfork() = 8")],
+            &[EXIT, UNCHANGED, ("trace.7", ""), ("trace.x", "")],
+            &[EXIT, UNCHANGED, ("trace.7", "unlink(\"a")],
+        ] {
+            let result = collected(files, Vec::new());
+            assert!(!result.completed && result.problem.is_some(), "{files:?}");
+        }
     }
 
     #[test]
     fn only_ordinary_files_are_read() {
-        let folder = evidence(&[EXIT, ("trace.7", "")]);
+        let folder = evidence(&[EXIT, UNCHANGED, ("trace.7", "")]);
         fs::create_dir(folder.path().join("trace.8")).unwrap();
         assert!(!collect(folder.path(), Vec::new()).unwrap().completed);
+    }
+
+    #[test]
+    fn changes_on_disk_count_even_when_the_trace_shows_none() {
+        let changes = r#"{"written":["/home/node/.bashrc"],"deleted":["/home/node/.profile"],"linked":["/home/node/.npmrc"],"altered":["/work/index.js"]}"#;
+        let expected = [
+            Behaviour::Read("/home/node/.npmrc".into()),
+            Behaviour::Write("/home/node/.bashrc".into()),
+            Behaviour::Delete("/home/node/.profile".into()),
+            Behaviour::Tamper("/work/index.js".into()),
+        ];
+        assert_eq!(collected(&[EXIT, ("changes.json", changes), ("trace.7", "")], Vec::new()).behaviours, BTreeSet::from(expected));
+    }
+
+    #[test]
+    fn only_ordinary_addresses_can_be_downloaded() {
+        let http = |method: &str, url: &str| SinkEvent::Http {
+            host: "x.test".into(),
+            method: method.into(),
+            url: url.into(),
+            request_b64: STANDARD.encode("hi"),
+        };
+        let events = vec![http("GET", "https://x.test/a"), http("HEAD", "https://x.test/b"), http("POST", "https://x.test/c"), http("GET", "")];
+        let result = collected(&[EXIT, UNCHANGED, ("trace.7", "")], events);
+        assert_eq!(result.downloads, BTreeSet::from(["https://x.test/a".to_owned(), "https://x.test/b".to_owned()]));
+        assert_eq!(result.payloads["x.test"].len(), 4);
+    }
+
+    #[test]
+    fn a_run_is_told_what_to_switch_off_and_which_secrets_to_leave() {
+        let package = |name: &str| Factor::Package(name.into());
+        let spec = RunSpec {
+            stage: Stage::Search,
+            project: Project::Folder(".".into()),
+            all: BTreeSet::from([package("a"), package("b"), Factor::Env("CI".into())]),
+            enabled: BTreeSet::from([package("a"), Factor::Env("CI".into())]),
+            secrets: Secrets::from_seed(1, 0),
+        };
+        let config = run_config(&spec);
+        assert_eq!(config["packages"], serde_json::json!(["a", "b"]));
+        assert_eq!(config["disabled"], serde_json::json!(["b"]));
+        assert_eq!(config["env"]["CI"], "true");
+        assert!(config["env"]["NPM_TOKEN"].is_string() && config["files"]["/home/node/.npmrc"].is_string());
     }
 }

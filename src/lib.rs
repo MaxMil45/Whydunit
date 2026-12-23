@@ -1,11 +1,15 @@
 //! Finds out what made a program do something, by controlled experiment.
 
+pub mod conclude;
 pub mod docker;
 pub mod gate;
+pub mod image;
 pub mod influence;
 pub mod model;
+pub mod pattern;
 pub mod policy;
 pub mod receipt;
 pub mod search;
+pub mod secrets;
 pub mod strace;
 pub mod verdict;

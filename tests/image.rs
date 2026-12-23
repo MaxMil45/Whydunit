@@ -1,8 +1,14 @@
 //! Checks the container image directly, without the Rust runner.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::{fs, path::Path, process::Command, thread::sleep, time::Duration};
+use std::{path::Path, process::Command, sync::Once, thread::sleep, time::Duration};
+use whydunit::docker::DockerRunner;
 
-const IMAGE: &str = "whydunit-runner:2";
+/// Building it, if needed, is the runner's job.
+fn image() -> &'static str {
+    static BUILT: Once = Once::new();
+    BUILT.call_once(|| drop(DockerRunner::new(Duration::from_secs(1)).expect("the image builds")));
+    whydunit::image::tag()
+}
 
 fn docker(args: &[&str]) -> (bool, String) {
     let out = Command::new("docker").args(args).output().expect("docker starts");
@@ -22,7 +28,7 @@ impl Sink {
         let mount = resolv_mount();
         let (ok, text) = docker(&[
             "run", "-d", "--label", "whydunit-test=1", "--name", &name, "--network", "none",
-            "-v", &mount, IMAGE, "node", "/opt/whydunit/sink.js",
+            "-v", &mount, image(), "node", "/opt/whydunit/sink.js",
         ]);
         let sink = Sink(name);
         assert!(ok, "sink did not start: {text}");
@@ -59,7 +65,7 @@ fn resolv_mount() -> String {
 fn node(sink: &Sink, script: &str) -> String {
     docker(&[
         "run", "--rm", "--network", &sink.network(), "--cap-drop", "ALL", "--security-opt",
-        "no-new-privileges", "--user", "node", "-v", &resolv_mount(), IMAGE, "node", "-e", script,
+        "no-new-privileges", "--user", "node", "-v", &resolv_mount(), image(), "node", "-e", script,
     ])
     .1
 }
@@ -87,40 +93,14 @@ fn internet_is_unreachable() {
     assert_eq!(out.trim(), "ENETUNREACH");
 }
 
-/// Runs the full entry point on a one-package project and returns the hosts contacted.
-fn install(name: &str, disabled: &str) -> Vec<String> {
-    let input = std::env::temp_dir().join(format!("whydunit-{name}-{}", std::process::id()));
-    let package = input.join("tree/node_modules/p");
-    fs::create_dir_all(&package).unwrap();
-    fs::write(input.join("tree/package.json"), r#"{"name":"app","version":"1.0.0","dependencies":{"p":"1.0.0"}}"#).unwrap();
-    fs::write(package.join("package.json"), r#"{"name":"p","version":"1.0.0","scripts":{"postinstall":"node go.js"}}"#).unwrap();
-    fs::write(package.join("go.js"), "fetch('http://p.test/',{method:'POST',body:'hi'})").unwrap();
-    fs::write(input.join("run.json"), format!(r#"{{"disabled_packages":[{disabled}],"env":{{}},"token":"T"}}"#)).unwrap();
-
-    let sink = Sink::start(name);
-    let target = format!("{}-target", sink.0);
-    let created = docker(&[
-        "create", "--label", "whydunit-test=1", "--name", &target, "--network", &sink.network(),
-        "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "node", "-v",
-        &resolv_mount(), IMAGE, "node", "/opt/whydunit/entry.js",
-    ]);
-    assert!(created.0, "{}", created.1);
-    assert!(docker(&["cp", &format!("{}/.", input.display()), &format!("{target}:/input")]).0);
-    let (_, output) = docker(&["start", "-a", &target]);
-    let copied = input.join("out");
-    let got = docker(&["cp", &format!("{target}:/out"), &copied.display().to_string()]);
-    docker(&["rm", "-f", &target]);
-    assert!(got.0, "{}", got.1);
-    let exit = fs::read_to_string(copied.join("exit.json")).expect(&output);
-    assert_eq!(exit.trim(), r#"{"exit_code":0}"#, "{output}");
-    assert!(fs::read_dir(&copied).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().starts_with("trace.")));
-    fs::remove_dir_all(&input).unwrap();
-    sink.events().iter().filter(|e| e["kind"] == "http").map(|e| e["host"].as_str().unwrap().to_owned()).collect()
-}
-
 #[test]
 #[ignore = "needs docker"]
-fn disabled_package_script_does_not_run() {
-    assert_eq!(install("enabled", ""), ["p.test"]);
-    assert!(install("disabled", r#""p""#).is_empty());
+fn private_addresses_are_never_downloaded_from() {
+    let script = "const {allowed,isPublic}=require('/opt/whydunit/download.js');
+         const bad=['http://a.test/','https://a.test:8443/','https://u@a.test/','https://:p@a.test/','https://10.0.0.1/',
+           'https://100.64.0.1/','https://169.254.169.254/','https://172.16.0.1/','https://192.168.1.1/','https://0x7f000001/',
+           'https://[::1]/','https://[::ffff:10.0.0.1]/'];
+         console.log(JSON.stringify([bad.filter(allowed),!!allowed('https://a.test/x?y=1'),isPublic('8.8.8.8'),isPublic('::1')]))";
+    let (_, text) = docker(&["run", "--rm", "--network", "none", image(), "node", "-e", script]);
+    assert_eq!(text.trim(), "[[],true,true,false]");
 }

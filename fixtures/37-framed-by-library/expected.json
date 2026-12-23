@@ -1,0 +1,37 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Tamper": "/work/node_modules/library/index.js"
+      },
+      "causes": [
+        [
+          {
+            "Package": "framer"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Connect": "framed.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "framer"
+          },
+          {
+            "Package": "victim"
+          }
+        ]
+      ],
+      "rewritten": [
+        "victim"
+      ]
+    }
+  ],
+  "influence": {
+    "framed.test": "NotObserved"
+  }
+}

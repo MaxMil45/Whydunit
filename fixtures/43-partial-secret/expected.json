@@ -1,0 +1,31 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Read": "/home/node/.aws/credentials"
+      },
+      "causes": [
+        [
+          {
+            "Package": "nibbler"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Connect": "partial.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "nibbler"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "partial.test": "Changed"
+  }
+}

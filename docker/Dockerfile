@@ -1,4 +1,5 @@
-FROM node:24-bookworm-slim
+# Pinned, because a newer npm or strace could quietly change what is observed.
+FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 # Compilers are here because some packages build native code when installed.
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
       strace openssl ca-certificates python3 make g++ \
@@ -14,6 +15,7 @@ RUN mkdir -p /opt/whydunit/ca/private && cd /opt/whydunit/ca \
     && cp ca.pem /usr/local/share/ca-certificates/whydunit.crt && update-ca-certificates >/dev/null
 ENV npm_config_update_notifier=false npm_config_audit=false npm_config_fund=false \
     NODE_EXTRA_CA_CERTS=/opt/whydunit/ca/ca.pem npm_config_nodedir=/usr/local
-COPY sink.js entry.js fetch.js download.js /opt/whydunit/
-RUN mkdir -p /input /work /out && chown node:node /work /out
+COPY sink.js entry.js switch.js fetch.js download.js /opt/whydunit/
+# The evidence in /out belongs to root, so the code under test cannot read or change it.
+RUN mkdir -p /input /work /files /out && chown node:node /work /files && chmod 700 /out
 WORKDIR /work

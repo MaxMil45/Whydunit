@@ -19,17 +19,19 @@ CONTACTS  stats.example.test                              PROVEN
   Cause     tiny-colours 2.1.1   (app > ui-kit > tiny-colours)
   And only when   CI is set
   Evidence  on its own: 5/5 runs    without it: 0/5 runs
-  Secret    ~/.aws/credentials CHANGES what is sent (fake token found, base64)
+  Secret    the fake ~/.aws/credentials was found in what was sent
 
 WRITES    ~/.bashrc                                       PROVEN
   Cause     either shell-helper or term-setup   (each does it alone)
 
 CONTACTS  cdn.example.test                                INCONCLUSIVE
-  Removing image-tool broke the install, so its absence proves nothing.
+  Why       with only image-tool enabled, the install did not finish normally
 
-Approve: 6 packages with no reportable behaviour seen
-Review:  tiny-colours, shell-helper, term-setup
+Review:   tiny-colours, shell-helper, term-setup
+1 behaviour has no proven cause, so no package is cleared of it.
 ```
+
+This is an illustration. The README shows real output.
 
 Three features make this different from a trace viewer:
 
@@ -41,7 +43,7 @@ Three features make this different from a trace viewer:
 
 1. **Fetch** packages with internet access and scripts disabled. No package code runs.
 2. **Run** in a disposable container with no internet. A fake internet answers every DNS name and records requests.
-3. **Observe** files, processes and connections with `strace`.
+3. **Observe** files, processes and connections with `strace`, and compare the disk before and after. The tracer runs as root and the install does not, so the evidence is out of its reach.
 4. **Set aside the noise floor**, meaning whatever happens with every factor turned off. Anything reportable in it is shown as inconclusive, never hidden.
 5. **Search** by turning factors off and on until a minimal cause remains (delta debugging). Then, for each member of that cause, remove only that member and search again if the behaviour is still there. This finds alternatives that share a member.
 6. **Confirm** using fresh runs that were not used in the search.
@@ -55,7 +57,7 @@ Tested with Docker 29.9.3 and `node:24-bookworm-slim` (npm 11.21.3):
 
 | Question | Result |
 |---|---|
-| Does `strace` work as a non-root user with all capabilities dropped? | Yes |
+| Does `strace` work as a non-root user with all capabilities dropped? | Yes, but the traced code could then edit its own trace, so the tracer is now a separate user |
 | Can a container with only loopback networking reach the fake server? | Yes; hostname and request body were recorded |
 | Is direct internet access blocked? | Yes, `ENETUNREACH` |
 | Does Docker's default DNS file work here? | **No.** `/etc/resolv.conf` must be overridden with `nameserver 127.0.0.1` |
@@ -66,14 +68,14 @@ HTTPS interception now works. Tracing is slow on very large installs; see the ph
 
 | Verdict | Requirement |
 |---|---|
-| `PROVEN` | Cause set alone: present 5/5. Each member removed from it: absent 5/5. All found causes removed from the full project: absent 5/5. Every absent run completed normally. |
+| `PROVEN` | With `CI` set and unset, separately: cause set alone: present 5/5. Each member removed from it: absent 5/5. All found causes removed from the full project: absent 5/5. Every absent run completed normally. |
 | `INTERMITTENT` | Seen in some but not all of 5 baseline runs. No cause is named. |
 | `INCONCLUSIVE` | Anything else, including when removing a package breaks the run. |
 
 - 5/5 against 0/5 has a one-sided Fisher exact probability of 1/252, about 0.4%, for a single comparison. It supports the claim; it is not certainty.
 - "PROVEN" means proven *under the tested conditions*. The report states those conditions.
 - Whydunit never says "malicious" or "safe". It reports behaviour and cause.
-- Secret influence is `INFLUENCES`, `NOT OBSERVED` or `INCONCLUSIVE`. Random payloads are inconclusive unless the fake token itself is found.
+- Secret influence is `INFLUENCES`, `NOT OBSERVED` or `INCONCLUSIVE`. Random payloads are inconclusive unless a fake secret itself is found, once being enough because the secrets are random. If several causes contact one host, each is tested on its own.
 
 ## 5. Known limits
 
@@ -81,8 +83,9 @@ HTTPS interception now works. Tracing is slow on very large installs; see the ph
 - The fake server cannot supply a real second-stage download, so later behaviour is missed.
 - Programs that pin certificates reveal their destination but not their content.
 - Containers share a kernel, so this is not a safe place for live malware. Demos use harmless planted examples.
-- If causes overlap (A+B or A+C), the first version may report only one. The report says "at least these causes".
-- npm itself reads `~/.npmrc`, so a package reading it is hard to separate at first. The first canary is therefore `~/.aws/credentials`.
+- There may be more causes than the search finds. The report says "at least these causes".
+- npm itself reads `~/.npmrc`. That is left out, and only reads by an install script are reported.
+- A package can make another look like its partner by acting only when it sees the other's effects. The experiments cannot tell that from real cooperation, so the report says so.
 - Linux behaviour only. A package may act differently on Windows.
 
 ## 6. What is and isn't new
@@ -100,7 +103,7 @@ What I did not find is a developer tool that applies controlled experiments to p
 | Observation | `strace -ff` | Works without admin; no kernel code. eBPF only if speed demands it |
 | Fake internet | Small Node server | Already in the image |
 | Evidence | JSON files | Diffable and readable by the web viewer |
-| Viewer | TypeScript, static site | Zero-install demo |
+| Viewer | Plain JavaScript, static site | Zero-install demo with no build step |
 
 No AI is needed to produce any verdict. No accounts, telemetry or cloud service.
 

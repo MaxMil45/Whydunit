@@ -1,6 +1,10 @@
 //! Reads `strace -ff -y` output, one process per file.
 
-use crate::model::Behaviour;
+use crate::{
+    model::Behaviour,
+    policy::{clean, is_sensitive},
+    secrets::NPM_OWN,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
@@ -8,50 +12,108 @@ use std::{
 
 /// Ports the fake internet records. Port 0 is only used to look up routes.
 const RECORDED_PORTS: [u16; 4] = [0, 53, 80, 443];
+/// Shared by all packages for scratch files.
+const SHARED_CACHE: &str = "/work/node_modules/.cache";
 
 #[derive(Debug, Default)]
 pub struct Trace {
     pub behaviours: BTreeSet<Behaviour>,
     /// Something was sent to a local port that the fake internet does not record.
     pub uncaptured: bool,
-    /// A process was started but its trace is missing.
-    pub missing: bool,
+    /// Why the trace cannot be relied on, if it cannot.
+    pub problem: Option<&'static str>,
+}
+
+/// Whose work a process is doing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Owner {
+    Npm,
+    /// The install script of the package in this folder.
+    Script(String),
+    Unknown,
+}
+
+struct Process {
+    /// Threads share a working folder, so this points into a common list.
+    folder: usize,
+    owner: Owner,
 }
 
 /// Reads one trace per process. `start` is the folder the first process began in.
+///
+/// Calls are replayed in the order they happened, because one thread can change the
+/// folder that a call in another thread is relative to.
 pub fn parse_traces(files: &BTreeMap<u32, String>, start: &str) -> Trace {
-    let children: BTreeSet<u32> = files.values().flat_map(|text| text.lines()).filter_map(started_process).collect();
-    let mut trace = Trace { missing: children.iter().any(|pid| !files.contains_key(pid)), ..Default::default() };
-
-    let first = files.keys().find(|pid| !children.contains(pid));
-    let mut waiting: Vec<(u32, Option<String>)> = first.map(|pid| (*pid, Some(start.to_owned()))).into_iter().collect();
-    let mut done = BTreeSet::new();
-    let mut unlinked = files.keys();
-    loop {
-        // Processes with no known parent are read last, with an unknown folder.
-        let Some((pid, folder)) = waiting.pop().or_else(|| unlinked.next().map(|pid| (*pid, None))) else {
-            return trace;
-        };
-        let Some(text) = files.get(&pid) else { continue };
-        if !done.insert(pid) {
-            continue;
-        }
-        let mut process = Process { folder, trace: &mut trace };
+    let mut trace = Trace::default();
+    let mut calls = Vec::new();
+    for (pid, text) in files {
         for line in text.lines() {
-            if let Some(call) = Call::parse(line) {
-                // A call whose arguments have an unexpected shape adds nothing.
-                let _ = process.record(&call);
+            let (at, line) = timestamp(line);
+            if line.is_empty() || line.starts_with("+++") || line.starts_with("---") {
+                continue;
             }
-            if let Some(child) = started_process(line) {
-                waiting.push((child, process.folder.clone()));
+            match Call::parse(line) {
+                Some(call) => calls.push((at, *pid, call)),
+                // A process killed in the middle of a call leaves it unfinished.
+                None if line.ends_with("<unfinished ...>") => {}
+                None => trace.problem = Some("part of its trace could not be read"),
             }
         }
     }
+    calls.sort_by_key(|(at, ..)| *at);
+
+    let children: BTreeSet<u32> = calls.iter().filter_map(|(_, _, call)| call.started_process()).collect();
+    if children.iter().any(|pid| !files.contains_key(pid)) {
+        trace.problem = Some("the trace of one of its processes is missing");
+    }
+    let mut folders = vec![Some(start.to_owned())];
+    let mut processes = BTreeMap::new();
+    // The install itself is the first process that nothing in the trace started.
+    let began = |text: &String| text.lines().next().map_or(0, |line| timestamp(line).0);
+    if let Some((pid, _)) = files.iter().filter(|(pid, _)| !children.contains(pid)).min_by_key(|(_, text)| began(text)) {
+        processes.insert(*pid, Process { folder: 0, owner: Owner::Npm });
+    }
+    let modules = format!("{start}/node_modules/");
+    for (_, pid, call) in &calls {
+        let process = processes.entry(*pid).or_insert_with(|| {
+            // Nothing links this process to a parent, so its folder is unknown.
+            folders.push(None);
+            Process { folder: folders.len() - 1, owner: Owner::Unknown }
+        });
+        let mut reader = Reader { folder: folders[process.folder].clone(), owner: &process.owner, trace: &mut trace };
+        // A call whose arguments have an unexpected shape adds nothing.
+        let _ = reader.record(call);
+        let folder = reader.folder;
+        // npm starts each script in the folder of its package.
+        if call.name == "execve"
+            && call.succeeded()
+            && process.owner == Owner::Npm
+            && let Some(folder) = folder.as_ref().filter(|folder| folder.starts_with(&modules))
+        {
+            process.owner = Owner::Script(folder.clone());
+        }
+        folders[process.folder].clone_from(&folder);
+        if let Some(child) = call.started_process() {
+            let (shared, owner) = (process.folder, process.owner.clone());
+            let folder = if call.args.iter().any(|arg| arg.contains("CLONE_FS")) {
+                shared
+            } else {
+                folders.push(folder);
+                folders.len() - 1
+            };
+            processes.insert(child, Process { folder, owner });
+        }
+    }
+    trace
 }
 
-fn started_process(line: &str) -> Option<u32> {
-    let call = Call::parse(line)?;
-    matches!(call.name, "clone" | "clone3" | "fork" | "vfork").then(|| call.result.parse().ok()).flatten()
+/// Splits off the time in nanoseconds that starts each line.
+fn timestamp(line: &str) -> (u128, &str) {
+    let parsed = line.split_once(' ').and_then(|(time, rest)| {
+        let (seconds, nanos) = time.split_once('.')?;
+        Some((seconds.parse::<u128>().ok()? * 1_000_000_000 + nanos.parse::<u128>().ok()?, rest.trim_start()))
+    });
+    parsed.unwrap_or((0, line))
 }
 
 struct Call<'a> {
@@ -74,6 +136,15 @@ impl<'a> Call<'a> {
         self.result.starts_with(|c: char| c.is_ascii_digit())
     }
 
+    /// Whether the file it named does not exist.
+    fn missed(&self) -> bool {
+        self.result.starts_with("-1 ENOENT")
+    }
+
+    fn started_process(&self) -> Option<u32> {
+        matches!(self.name, "clone" | "clone3" | "fork" | "vfork").then(|| self.result.parse().ok()).flatten()
+    }
+
     /// The real path that was opened, after following links.
     fn opened_path(&self) -> Option<String> {
         let (_, path) = self.result.split_once('<')?;
@@ -81,12 +152,13 @@ impl<'a> Call<'a> {
     }
 }
 
-struct Process<'a> {
+struct Reader<'a> {
     folder: Option<String>,
+    owner: &'a Owner,
     trace: &'a mut Trace,
 }
 
-impl Process<'_> {
+impl Reader<'_> {
     /// Returns `None` when an argument does not have the expected shape.
     fn record(&mut self, call: &Call) -> Option<()> {
         let arg = |i: usize| call.args.get(i).copied();
@@ -103,6 +175,10 @@ impl Process<'_> {
                 }
                 return Some(());
             }
+            "open" | "access" | "stat" | "lstat" if call.missed() => self.missed(self.resolve(arg(0)?)?),
+            "openat" | "openat2" | "faccessat" | "faccessat2" | "newfstatat" | "statx" if call.missed() => {
+                self.missed(path_at(arg(0)?, arg(1)?)?);
+            }
             _ => {}
         }
         if !call.succeeded() {
@@ -114,7 +190,7 @@ impl Process<'_> {
             "open" => self.opened(call.opened_path().or_else(|| self.resolve(arg(0)?))?, arg(1)?),
             "openat" => self.opened(call.opened_path().or_else(|| path_at(arg(0)?, arg(1)?))?, arg(2)?),
             "openat2" => {
-                let flags = arg(2)?.split_once("flags=")?.1;
+                let flags = arg(2)?.split_once("flags=")?.1.split([',', '}']).next()?;
                 self.opened(call.opened_path().or_else(|| path_at(arg(0)?, arg(1)?))?, flags);
             }
             "creat" => self.wrote(call.opened_path().or_else(|| self.resolve(arg(0)?))?),
@@ -154,9 +230,9 @@ impl Process<'_> {
     }
 
     fn opened(&mut self, path: String, flags: &str) {
-        let mode = flags.split(['|', ',']).next().unwrap_or_default();
+        let mode = flags.split('|').next().unwrap_or_default();
         if matches!(mode, "O_RDONLY" | "O_RDWR") {
-            self.trace.behaviours.insert(Behaviour::Read(path.clone()));
+            self.read(path.clone());
         }
         // A file can be emptied even when it is opened only for reading.
         if matches!(mode, "O_WRONLY" | "O_RDWR") || flags.split('|').any(|flag| flag == "O_TRUNC") {
@@ -164,17 +240,40 @@ impl Process<'_> {
         }
     }
 
+    fn read(&mut self, path: String) {
+        if *self.owner != Owner::Npm || path != NPM_OWN {
+            self.trace.behaviours.insert(Behaviour::Read(path));
+        }
+    }
+
+    fn missed(&mut self, path: String) {
+        if *self.owner != Owner::Npm && is_sensitive(&path) {
+            self.trace.behaviours.insert(Behaviour::Probe(path));
+        }
+    }
+
     fn linked(&mut self, from: String, to: String) {
-        self.trace.behaviours.insert(Behaviour::Read(from));
+        self.read(from);
         self.wrote(to);
     }
 
     fn wrote(&mut self, path: String) {
+        self.altered(&path);
         self.trace.behaviours.insert(Behaviour::Write(path));
     }
 
     fn deleted(&mut self, path: String) {
+        self.altered(&path);
         self.trace.behaviours.insert(Behaviour::Delete(path));
+    }
+
+    /// Notes a change that a script made inside the project but outside its own package.
+    fn altered(&mut self, path: &str) {
+        let Owner::Script(own) = self.owner else { return };
+        let path = clean(path);
+        if inside(&path, "/work") && !inside(&path, own) && !inside(&path, SHARED_CACHE) {
+            self.trace.behaviours.insert(Behaviour::Tamper(path));
+        }
     }
 
     fn contacted(&mut self, address: &str) -> Option<()> {
@@ -226,7 +325,12 @@ fn path_at(directory: &str, path: &str) -> Option<String> {
     if path.starts_with('/') {
         return Some(path);
     }
-    Some(format!("{}/{path}", folder_of(directory)?.trim_end_matches('/')))
+    Some(format!("{}/{path}", folder_of(directory).as_deref().unwrap_or("?").trim_end_matches('/')))
+}
+
+/// Whether a path is a folder or something in it.
+fn inside(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Reads the folder from a descriptor such as `3</tmp>`.
@@ -428,15 +532,79 @@ mod tests {
 
     #[test]
     fn children_inherit_the_working_folder() {
-        let parent = "chdir(\"/home/node\") = 0\nclone3({flags=CLONE_VM|CLONE_FS, exit_signal=0} => {parent_tid=[9]}, 88) = 9\nvfork() = 8\nchdir(\"/tmp\") = 0";
-        let found = trace(&[(20, parent), (8, "unlink(\"x\") = 0"), (9, "unlink(\"y\") = 0")]);
-        assert_eq!(found.behaviours, BTreeSet::from([Delete("/home/node/x".into()), Delete("/home/node/y".into())]));
-        assert!(!found.missing);
+        let parent = "1.1 chdir(\"/home/node\") = 0\n1.2 vfork() = 8\n1.3 chdir(\"/tmp\") = 0";
+        let found = trace(&[(20, parent), (8, "1.4 unlink(\"x\") = 0")]);
+        assert_eq!(found.behaviours, BTreeSet::from([Delete("/home/node/x".into())]));
+        assert_eq!(found.problem, None);
+    }
+
+    #[test]
+    fn threads_share_the_working_folder() {
+        let parent = "1.1 clone(child_stack=0x1, flags=CLONE_VM|CLONE_FS, parent_tid=[9]) = 9\n1.2 chdir(\"/home/node\") = 0";
+        let found = trace(&[(20, parent), (9, "1.3 unlink(\".bashrc\") = 0\n1.4 chdir(\"/tmp\") = 0")]);
+        assert_eq!(found.behaviours, BTreeSet::from([Delete("/home/node/.bashrc".into())]));
     }
 
     #[test]
     fn a_child_without_a_trace_is_noticed() {
-        assert!(trace(&[(7, "vfork() = 8")]).missing);
+        assert!(trace(&[(7, "vfork() = 8")]).problem.is_some());
+    }
+
+    /// npm (process 1) starts the script of `own`, which runs `script` as process 2.
+    fn as_script(script: &str) -> BTreeSet<Behaviour> {
+        let script = format!("1.2 chdir(\"/work/node_modules/own\") = 0\n1.3 execve(\"/bin/sh\", [\"sh\"], 0x1 /* 9 vars */) = 0\n1.4 {script}");
+        let mut found = trace(&[(1, "1.1 vfork() = 2"), (2, &script)]);
+        assert_eq!(found.problem, None);
+        found.behaviours.remove(&Exec("/bin/sh".into()));
+        found.behaviours
+    }
+
+    #[test]
+    fn changing_someone_elses_files_is_tampering() {
+        let other = "/work/node_modules/other/index.js";
+        for call in [format!("unlink(\"{other}\") = 0"), "unlink(\"../other/index.js\") = 0".into()] {
+            assert!(as_script(&call).contains(&Tamper(other.into())), "{call}");
+        }
+        assert!(as_script("mkdir(\"/work/src\", 0777) = 0").contains(&Tamper("/work/src".into())));
+        for call in ["mkdir(\"build\", 0777) = 0", "mkdir(\"/work/node_modules/.cache/x\", 0777) = 0", "mkdir(\"/tmp/x\", 0777) = 0"] {
+            assert!(!as_script(call).iter().any(|b| matches!(b, Tamper(_))), "{call}");
+        }
+        // npm itself arranges files between packages.
+        assert_eq!(trace(&[(1, "mkdir(\"/work/node_modules/x\", 0777) = 0")]).behaviours, BTreeSet::from([Write("/work/node_modules/x".into())]));
+    }
+
+    #[test]
+    fn only_scripts_are_reported_for_reading_npm_settings() {
+        let read = "openat(AT_FDCWD</work>, \"/home/node/.npmrc\", O_RDONLY) = 3</home/node/.npmrc>";
+        assert!(trace(&[(1, read)]).behaviours.is_empty());
+        assert_eq!(as_script(read), BTreeSet::from([Read(NPM_OWN.into())]));
+    }
+
+    #[test]
+    fn looking_for_a_missing_secret_is_noticed() {
+        let missing = |path: &str| format!("openat(AT_FDCWD</work>, \"{path}\", O_RDONLY) = -1 ENOENT (No such file or directory)");
+        assert_eq!(as_script(&missing("/home/node/.kube/config")), BTreeSet::from([Probe("/home/node/.kube/config".into())]));
+        for asked in [
+            r#"access("/home/node/.netrc", F_OK) = -1 ENOENT (No such file or directory)"#,
+            r#"statx(AT_FDCWD</work>, "/home/node/.netrc", AT_STATX_SYNC_AS_STAT, STATX_ALL, 0x7ffd) = -1 ENOENT (No such file or directory)"#,
+        ] {
+            assert_eq!(as_script(asked), BTreeSet::from([Probe("/home/node/.netrc".into())]), "{asked}");
+        }
+        assert!(as_script(&missing("/home/node/other")).is_empty());
+        assert!(trace(&[(1, &missing("/home/node/.kube/config"))]).behaviours.is_empty());
+    }
+
+    #[test]
+    fn a_line_that_cannot_be_read_spoils_the_trace() {
+        assert!(trace(&[(7, "unlink(\"/x")]).problem.is_some());
+        assert_eq!(trace(&[(7, "1.5 unlink(\"/x\" <unfinished ...>\n1.6 +++ killed by SIGKILL +++")]).problem, None);
+    }
+
+    #[test]
+    fn strange_folder_names_do_not_hide_a_call() {
+        // strace escapes the bracket that would otherwise end the folder name early.
+        let line = r#"openat(AT_FDCWD</tmp/a\76b)x>, "/home/node/.bashrc", O_WRONLY|O_APPEND) = 3</home/node/.bashrc>"#;
+        assert!(trace(&[(1, line)]).behaviours.contains(&Write("/home/node/.bashrc".into())));
     }
 
     #[test]
@@ -458,6 +626,9 @@ mod tests {
     #[test]
     fn less_common_writes_are_seen() {
         check(r#"openat2(AT_FDCWD</work>, "x", {flags=O_WRONLY|O_CREAT, mode=0666, resolve=0}, 24) = 3</work/x>"#, &[Write("/work/x".into())]);
+        check(r#"openat2(AT_FDCWD</>, "/x", {flags=O_RDONLY|O_TRUNC, mode=0, resolve=0}, 24) = 3</x>"#, &[Read("/x".into()), Write("/x".into())]);
+        // The folder was deleted, so strace does not name it.
+        check(r#"unlinkat(5, "x", 0) = 0"#, &[Delete("?/x".into())]);
         check(r#"truncate("/etc/x", 0) = 0"#, &[Write("/etc/x".into())]);
         check(r#"symlink("/etc/hosts", "/tmp/l") = 0"#, &[Write("/tmp/l".into())]);
         check(r#"symlinkat("/etc/hosts", AT_FDCWD</tmp>, "l") = 0"#, &[Write("/tmp/l".into())]);
@@ -483,7 +654,8 @@ mod tests {
     }
 
     #[test]
-    fn noise_and_truncated_lines_are_skipped() {
-        check("+++ exited with 0 +++\n--- SIGCHLD {si_signo=SIGCHLD} ---\nopenat(AT_FDCWD</work>, \"/x\nopenat(", &[]);
+    fn noise_is_skipped() {
+        let found = trace(&[(7, "+++ exited with 0 +++\n1.2 --- SIGCHLD {si_signo=SIGCHLD} ---\n")]);
+        assert!(found.behaviours.is_empty() && found.problem.is_none());
     }
 }

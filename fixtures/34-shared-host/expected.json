@@ -1,0 +1,56 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Read": "/home/node/.aws/credentials"
+      },
+      "causes": [
+        [
+          {
+            "Package": "thief"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Connect": "shared.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "honest"
+          }
+        ],
+        [
+          {
+            "Package": "thief"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "shared.test": "TokenFound"
+  },
+  "by_cause": {
+    "shared.test": [
+      {
+        "cause": [
+          {
+            "Package": "honest"
+          }
+        ],
+        "influence": "NotObserved"
+      },
+      {
+        "cause": [
+          {
+            "Package": "thief"
+          }
+        ],
+        "influence": "TokenFound"
+      }
+    ]
+  }
+}

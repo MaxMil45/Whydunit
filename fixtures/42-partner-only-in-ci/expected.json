@@ -1,0 +1,33 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "partner.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "helper"
+          },
+          {
+            "Package": "sender"
+          },
+          {
+            "Env": "CI"
+          }
+        ],
+        [
+          {
+            "Package": "sender"
+          },
+          {
+            "EnvUnset": "CI"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "partner.test": "NotObserved"
+  }
+}

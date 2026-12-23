@@ -4,11 +4,14 @@ version = "0.1.0"
 edition = "2024"
 description = "Proves which package caused what an npm install did"
 license = "MIT"
+rust-version = "1.88"
+exclude = ["/.github", "/demo", "/docs", "/fixtures", "/projects", "/web"]
 repository = "https://github.com/MaxMil45/Whydunit"
 
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.23.1"
+ctrlc = "3.5.4"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tempfile = "3.27.0"

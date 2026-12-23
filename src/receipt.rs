@@ -1,6 +1,7 @@
 //! Writes what was found in plain words, claiming no more than was shown.
 
 use crate::{
+    conclude::Conclusions,
     docker::Package,
     influence::Influence,
     model::{Behaviour, Factor, Factors},
@@ -12,24 +13,23 @@ use std::{
 };
 
 const LIMITS: &str = "This covers one tested setup: Linux, a fake internet and fake secrets. \
-                      It does not mean a package is safe.";
+                      It does not mean a package is safe. The project's own install scripts are not run.";
 /// Five or more writes or deletes inside one folder are shown as a single line.
 const GROUP_THRESHOLD: usize = 5;
 
-pub fn render(packages: &[Package], findings: &[Finding], influence: &BTreeMap<String, Influence>) -> String {
+pub fn render(packages: &[Package], conclusions: &Conclusions) -> String {
     if packages.is_empty() {
         return format!("No package runs code during install.\n\n{LIMITS}\n");
     }
     let mut text = String::new();
-    write_receipt(&mut text, packages, findings, influence).expect("writing to a string cannot fail");
+    write_receipt(&mut text, packages, conclusions).expect("writing to a string cannot fail");
     text
 }
 
 fn write_receipt(
     text: &mut String,
     packages: &[Package],
-    findings: &[Finding],
-    influence: &BTreeMap<String, Influence>,
+    Conclusions { findings, influence, by_cause }: &Conclusions,
 ) -> std::fmt::Result {
     if findings.is_empty() {
         writeln!(text, "No reportable behaviour seen.\n")?;
@@ -57,7 +57,10 @@ fn write_receipt(
                     named.extend(cause.iter().filter_map(location));
                 }
                 for place in entry.rewritten {
-                    writeln!(text, "  Note      {} had its own files changed by its partner, so it may be innocent", name_of(place, packages))?;
+                    writeln!(text, "  Note      {} ran files changed by its partner, so it may be innocent", name_of(place, packages))?;
+                }
+                if entry.rewritten.is_empty() && causes.iter().any(|cause| cause.iter().filter_map(location).count() > 1) {
+                    writeln!(text, "  Note      One may only be reacting to the other, so check what each does")?;
                 }
                 if causes.len() == 1 {
                     writeln!(text, "  Evidence  present {REPEATS}/{REPEATS} runs with this alone, 0/{REPEATS} without it")?;
@@ -78,13 +81,15 @@ fn write_receipt(
         if let Some(host) = entry.host
             && let Some(influence) = influence.get(host)
         {
-            let words = match influence {
-                Influence::Influences { token_found: true } => "the fake token was found in what was sent",
-                Influence::Influences { token_found: false } => "changing the fake token changed what was sent",
-                Influence::NotObserved => "changing the fake token changed nothing that was sent",
-                Influence::Inconclusive => "could not tell whether the token affects what was sent",
-            };
-            writeln!(text, "  Secret    {words}")?;
+            match by_cause.get(host) {
+                Some(each) => {
+                    for one in each {
+                        let names: Vec<_> = one.cause.iter().filter_map(location).map(|place| name_of(place, packages)).collect();
+                        writeln!(text, "  Secret    {}: {}", names.join(" and "), secret_words(&one.influence))?;
+                    }
+                }
+                None => writeln!(text, "  Secret    {}", secret_words(influence))?,
+            }
         }
         writeln!(text)?;
     }
@@ -104,6 +109,17 @@ fn write_receipt(
         writeln!(text, "No reportable behaviour linked to {} {noun}: {}", quiet.len(), quiet.join(", "))?;
     }
     writeln!(text, "\n{LIMITS}")
+}
+
+fn secret_words(influence: &Influence) -> String {
+    match influence {
+        Influence::Influences { found } if !found.is_empty() => {
+            format!("the fake {} was found in what was sent", found.iter().cloned().collect::<Vec<_>>().join(" and "))
+        }
+        Influence::Influences { .. } => "changing the fake secrets changed what was sent".into(),
+        Influence::NotObserved => "changing the fake secrets changed nothing that was sent".into(),
+        Influence::Inconclusive => "could not tell whether the fake secrets affect what was sent".into(),
+    }
 }
 
 struct Entry<'a> {
@@ -160,6 +176,8 @@ fn group_findings(findings: &[Finding]) -> Vec<Entry<'_>> {
             Behaviour::Write(path) => ("WRITES", path.as_str(), None),
             Behaviour::Delete(path) => ("DELETES", path.as_str(), None),
             Behaviour::Exec(path) => ("RUNS", path.as_str(), None),
+            Behaviour::Probe(path) => ("LOOKS FOR", path.as_str(), None),
+            Behaviour::Tamper(path) => ("ALTERS", path.as_str(), None),
         };
         entries.push(Entry { verb, what: what.to_owned(), host, verdict: &finding.verdict, rewritten: &finding.rewritten, count: 1 });
     }
@@ -170,8 +188,17 @@ fn groupable(behaviour: &Behaviour) -> Option<(&'static str, String)> {
     match behaviour {
         Behaviour::Write(path) => group_folder(path).map(|f| ("WRITES", f)),
         Behaviour::Delete(path) => group_folder(path).map(|f| ("DELETES", f)),
+        Behaviour::Tamper(path) => altered_package(path).map(|f| ("ALTERS", f)),
         _ => None,
     }
+}
+
+/// The folder of the package that a changed file belongs to.
+fn altered_package(path: &str) -> Option<String> {
+    let at = path.rfind("/node_modules/")? + "/node_modules/".len();
+    let names = if path[at..].starts_with('@') { 2 } else { 1 };
+    let (end, _) = path[at..].match_indices('/').nth(names - 1)?;
+    Some(path[..at + end].to_owned())
 }
 
 /// Returns the shallowest folder under which many files can be summarised without
@@ -239,9 +266,13 @@ fn describe(package: &Package) -> String {
     printable(&format!("{name} {}{path}", package.version))
 }
 
-/// Paths and names come from the code under test, so they may hold terminal commands.
+/// Paths and names come from the code under test, so they may hold terminal commands,
+/// or invisible characters that make one name look like another.
 fn printable(text: &str) -> String {
-    text.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
+    let hidden = |c: char| {
+        c.is_control() || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    text.chars().map(|c| if hidden(c) { c.escape_default().to_string() } else { c.to_string() }).collect()
 }
 
 #[cfg(test)]
@@ -276,14 +307,19 @@ mod tests {
         Verdict::Proven { causes: causes.iter().map(|c| set(c)).collect() }
     }
 
+    fn found(names: &[&str]) -> Influence {
+        Influence::Influences { found: names.iter().map(|n| (*n).to_owned()).collect() }
+    }
+
     fn receipt(findings: &[Finding], influence: Option<Influence>) -> String {
         let packages = [package("a"), package("b"), package("a/node_modules/deep")];
-        render(&packages, findings, &influence.map(|i| ("x.test".into(), i)).into_iter().collect())
+        let influence = influence.map(|i| ("x.test".into(), i)).into_iter().collect();
+        render(&packages, &Conclusions { findings: findings.to_vec(), influence, ..Default::default() })
     }
 
     #[test]
     fn a_proven_cause_shows_its_evidence_and_path() {
-        let text = receipt(&[contact(proven(&[&["a/node_modules/deep", "CI"]]))], Some(Influence::Influences { token_found: true }));
+        let text = receipt(&[contact(proven(&[&["a/node_modules/deep", "CI"]]))], Some(found(&["NPM_TOKEN"])));
         assert_eq!(
             text,
             "\
@@ -291,12 +327,12 @@ CONTACTS  x.test                                        PROVEN
   Cause     deep 1.2.3 (a > deep)
   Only when CI is set
   Evidence  present 5/5 runs with this alone, 0/5 without it
-  Secret    the fake token was found in what was sent
+  Secret    the fake NPM_TOKEN was found in what was sent
 
 Review:   deep 1.2.3 (a > deep)
 No reportable behaviour linked to 2 packages: a 1.2.3, b 1.2.3
 
-This covers one tested setup: Linux, a fake internet and fake secrets. It does not mean a package is safe.
+This covers one tested setup: Linux, a fake internet and fake secrets. It does not mean a package is safe. The project's own install scripts are not run.
 "
         );
     }
@@ -315,7 +351,29 @@ This covers one tested setup: Linux, a fake internet and fake secrets. It does n
         let mut finding = contact(proven(&[&["a", "b"]]));
         finding.rewritten.insert("b".into());
         let text = receipt(&[finding], None);
-        assert!(text.contains("  Note      b 1.2.3 had its own files changed by its partner, so it may be innocent\n"), "{text}");
+        assert!(text.contains("  Note      b 1.2.3 ran files changed by its partner, so it may be innocent\n"), "{text}");
+        assert!(receipt(&[contact(proven(&[&["a", "b"]]))], None).contains("One may only be reacting to the other"));
+    }
+
+    #[test]
+    fn a_leak_names_only_the_package_that_leaks() {
+        let one = |name: &str, influence| crate::conclude::CauseInfluence { cause: set(&[name]), influence };
+        let conclusions = Conclusions {
+            findings: vec![contact(proven(&[&["a"], &["b"]]))],
+            influence: BTreeMap::from([("x.test".into(), found(&["NPM_TOKEN"]))]),
+            by_cause: BTreeMap::from([("x.test".into(), vec![one("a", Influence::NotObserved), one("b", found(&["NPM_TOKEN"]))])]),
+        };
+        let text = render(&[package("a"), package("b")], &conclusions);
+        assert!(text.contains("  Secret    a 1.2.3: changing the fake secrets changed nothing that was sent\n"), "{text}");
+        assert!(text.contains("  Secret    b 1.2.3: the fake NPM_TOKEN was found in what was sent\n"), "{text}");
+    }
+
+    #[test]
+    fn altered_files_are_grouped_by_the_package_they_belong_to() {
+        let altered = |n| finding(Behaviour::Tamper(format!("/work/node_modules/@x/lib/dist/{n}.js")), proven(&[&["a"]]));
+        let text = receipt(&(0..6).map(altered).collect::<Vec<_>>(), None);
+        assert!(text.contains("ALTERS    /work/node_modules/@x/lib/... (6 files)"), "{text}");
+        assert_eq!(altered_package("/work/index.js"), None);
     }
 
     #[test]
@@ -325,6 +383,8 @@ This covers one tested setup: Linux, a fake internet and fake secrets. It does n
             (Behaviour::Write("/p".into()), "WRITES    /p "),
             (Behaviour::Delete("/p".into()), "DELETES   /p "),
             (Behaviour::Exec("/p".into()), "RUNS      /p "),
+            (Behaviour::Probe("/p".into()), "LOOKS FOR /p "),
+            (Behaviour::Tamper("/p".into()), "ALTERS    /p "),
         ] {
             let text = receipt(&[finding(behaviour, proven(&[&["a"]]))], None);
             assert!(text.starts_with(start), "{text}");
@@ -334,9 +394,10 @@ This covers one tested setup: Linux, a fake internet and fake secrets. It does n
     #[test]
     fn secret_wording_matches_the_evidence() {
         for (influence, words) in [
-            (Influence::Influences { token_found: false }, "changing the fake token changed what was sent"),
-            (Influence::NotObserved, "changing the fake token changed nothing that was sent"),
-            (Influence::Inconclusive, "could not tell whether the token affects what was sent"),
+            (found(&["NPM_TOKEN", "~/.npmrc"]), "the fake NPM_TOKEN and ~/.npmrc was found in what was sent"),
+            (found(&[]), "changing the fake secrets changed what was sent"),
+            (Influence::NotObserved, "changing the fake secrets changed nothing that was sent"),
+            (Influence::Inconclusive, "could not tell whether the fake secrets affect what was sent"),
         ] {
             let text = receipt(&[contact(proven(&[&["a"]]))], Some(influence));
             assert!(text.contains(&format!("  Secret    {words}\n")), "{text}");
@@ -358,13 +419,15 @@ This covers one tested setup: Linux, a fake internet and fake secrets. It does n
     #[test]
     fn quiet_projects_say_so() {
         assert!(receipt(&[], None).starts_with("No reportable behaviour seen.\n"));
-        assert!(render(&[], &[], &BTreeMap::new()).starts_with("No package runs code during install.\n"));
+        assert!(render(&[], &Conclusions::default()).starts_with("No package runs code during install.\n"));
     }
 
     #[test]
     fn control_characters_cannot_reach_the_terminal() {
         let text = receipt(&[finding(Behaviour::Write("/x\u{1b}[2J\n".into()), proven(&[&["a"]]))], None);
         assert!(!text.contains('\u{1b}') && text.contains("/x\\u{1b}[2J\\n"), "{text}");
+        let text = receipt(&[finding(Behaviour::Write("/x\u{202e}gpj".into()), proven(&[&["a"]]))], None);
+        assert!(!text.contains('\u{202e}'), "{text}");
     }
 
     #[test]
