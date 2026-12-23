@@ -48,3 +48,31 @@ reviewer had rated `41` as the worst hole in the project. Testing it showed that
   secrets had changed to "could not tell". A test now covers it.
 - Tracing only the calls that matter (`--seccomp-bpf`) cut one file-heavy benchmark from 7.6 to 1.9 seconds.
   Part of that was then spent on also noticing programs that only ask whether a file exists.
+
+## Full gate after the fixes
+
+| Metric | Run 1 | Run 2 |
+|---|---|---|
+| Planted scenarios | 41/42 | **42/42** |
+| Clean scenarios | 5/5 | **5/5** |
+| False accusations | 1 | **0** |
+| Experiments / time | 3,723 experiments, 4,850 s | 3,723 experiments, 4,023 s |
+
+The engine did not change between the runs. The one miss was `23-rewrites-neighbour`, where one
+package overwrites another's install script. The new `ALTERS` finding reported that, correctly, but
+the expected answer was older than the finding and did not list it. The answer was corrected, not
+the engine.
+
+## Real projects on the new engine
+
+| Project | Result |
+|---|---|
+| `esbuild`, `core-js`, `sharp`, `vite`, `swc` | Nothing reportable |
+| `nest` | Contacts `opencollective.com`, only when `CI` is not set |
+| `bcrypt` | Contacts `github.com` and `release-assets.githubusercontent.com` |
+| `sqlite3` | Contacts `github.com`; there is no ready-made build for this Node version, so it then compiles |
+| `puppeteer` | Contacts `storage.googleapis.com`; fills `~/.cache/puppeteer` |
+| `multi-script` | The same contacts from `bcrypt` and `nest`; nothing linked to the other four packages |
+
+These match the phase 1 results. No secret was seen to affect anything sent. `esbuild` and `core-js`
+ran before the HTTPS mistake above was fixed, but neither made any contact. `cypress` was not run again.

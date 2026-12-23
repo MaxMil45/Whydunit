@@ -71,8 +71,7 @@ thing, innocent bystanders, and installs that break when a package is removed.
 
 The [first attempt failed](docs/phase-0-results.md) with three false accusations. Later,
 [six scenarios written to break it](docs/adversarial-round-1.md) found four more faults, and a
-[full audit](docs/adversarial-round-2.md) found many more. The last full run passed
-all 25 scenarios that existed then. There are now 47, and a full run of those is still to be recorded. The
+[full audit](docs/adversarial-round-2.md) found many more. All 47 scenarios now get the right answer. The
 [results on real projects](docs/phase-1-results.md) are recorded too. The author wrote both the
 engine and the planted cases, so treat the scores as a regression test, not independent proof.
 
