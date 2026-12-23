@@ -39,3 +39,10 @@
 
 - **Speed on huge binaries:** unpacking Cypress 37 times under `strace` took ~41 minutes. Phase 2+ caching or faster tracing could help.
 - **Linux only, `CI` only:** only `CI` is varied automatically so far; other triggers (date, username, hostname, import-time code) belong to Phase 2.
+- **Older runs:** the separate better-sqlite3 and Cypress runs predate the non-CI check, so they show only how those packages behave with `CI` set.
+
+## Later correction
+
+Secret influence was tested in only one environment when a host was contacted in both. A package
+that sent the secret only outside CI would have been reported as "changed nothing that was sent".
+Both environments are now tested, and `19-careful-outside-ci` covers it.
