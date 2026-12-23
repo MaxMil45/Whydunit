@@ -298,7 +298,7 @@ fn run_config(spec: &RunSpec) -> serde_json::Value {
         .difference(&spec.enabled)
         .filter_map(|factor| match factor {
             Factor::Package(name) => Some(name),
-            Factor::Env(_) => None,
+            Factor::Env(_) | Factor::EnvUnset(_) => None,
         })
         .collect();
     let env: BTreeMap<_, _> = spec
@@ -306,7 +306,7 @@ fn run_config(spec: &RunSpec) -> serde_json::Value {
         .iter()
         .filter_map(|factor| match factor {
             Factor::Env(name) => Some((name, "true")),
-            Factor::Package(_) => None,
+            Factor::Package(_) | Factor::EnvUnset(_) => None,
         })
         .collect();
     serde_json::json!({ "disabled_packages": disabled, "env": env, "token": spec.token })

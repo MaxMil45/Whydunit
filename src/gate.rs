@@ -129,15 +129,15 @@ pub struct Outcome {
     pub seconds: f64,
 }
 
-/// At least 13 of 14 planted answers, all 3 clean ones, nobody wrongly accused,
+/// At least 14 of 15 planted answers, all 3 clean ones, nobody wrongly accused,
 /// and every investigation finished.
 pub fn passes(outcomes: &[Outcome]) -> bool {
     let count = |planted: bool, correct: bool| {
         outcomes.iter().filter(|o| o.planted == planted && (o.score.correct || !correct)).count()
     };
-    count(true, false) == 14
+    count(true, false) == 15
         && count(false, false) == 3
-        && count(true, true) >= 13
+        && count(true, true) >= 14
         && count(false, true) == 3
         && outcomes.iter().all(|o| o.score.false_accusations == 0 && o.error.is_none())
 }
@@ -183,8 +183,32 @@ pub fn conclude(
     influence: &mut BTreeMap<String, Influence>,
 ) -> anyhow::Result<()> {
     *findings = investigate(runner, project, factors, TOKEN_A)?;
-    if findings.iter().any(|f| matches!(f.behaviour, Behaviour::Connect(_))) {
+    let connects: Vec<_> = findings
+        .iter()
+        .filter_map(|f| match &f.behaviour {
+            Behaviour::Connect(host) => Some((host, &f.verdict)),
+            _ => None,
+        })
+        .collect();
+    if connects.is_empty() {
+        return Ok(());
+    }
+    let env_unset_only = |verdict: &Verdict| match verdict {
+        Verdict::Proven { causes } => {
+            !causes.is_empty() && causes.iter().all(|c| c.iter().any(|f| matches!(f, Factor::EnvUnset(_))))
+        }
+        _ => false,
+    };
+    let need_ci = connects.iter().any(|(_, v)| !env_unset_only(v));
+    if need_ci {
         *influence = test_influence(runner, project, factors)?;
+    }
+    let has_missing_host = connects.iter().any(|(host, _)| !influence.contains_key(*host));
+    let plain: Factors = factors.iter().filter(|f| matches!(f, Factor::Package(_))).cloned().collect();
+    if (connects.iter().any(|(_, v)| env_unset_only(v)) || has_missing_host) && plain != *factors {
+        for (host, verdict) in test_influence(runner, project, &plain)? {
+            influence.entry(host).or_insert(verdict);
+        }
     }
     Ok(())
 }
@@ -342,12 +366,44 @@ mod tests {
     }
 
     #[test]
-    fn gate_needs_thirteen_planted_all_clean_no_accusations_and_no_errors() {
+    fn conclude_tests_secret_influence_for_non_ci_hosts() {
+        struct NonCiLeak;
+        impl Runner for NonCiLeak {
+            fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
+                let active = spec.enabled.contains(&Factor::Package("p".into())) && !spec.enabled.contains(&Factor::Env("CI".into()));
+                Ok(RunResult {
+                    completed: true,
+                    exit_code: Some(0),
+                    behaviours: active.then(contact).into_iter().collect(),
+                    payloads: active
+                        .then(|| ("x.test".into(), vec![spec.token.clone().into_bytes()]))
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                })
+            }
+        }
+        let factors = Factors::from([Factor::Package("p".into()), Factor::Env("CI".into())]);
+        let mut findings = Vec::new();
+        let mut influence = BTreeMap::new();
+        conclude(&NonCiLeak, &Project::Folder(".".into()), &factors, &mut findings, &mut influence).unwrap();
+        assert_eq!(
+            findings,
+            [Finding {
+                behaviour: contact(),
+                verdict: Verdict::Proven { causes: vec![Factors::from([Factor::Package("p".into()), Factor::EnvUnset("CI".into())])] },
+            }]
+        );
+        assert_eq!(influence, BTreeMap::from([("x.test".into(), Influence::Influences { token_found: true })]));
+    }
+
+    #[test]
+    fn gate_needs_fourteen_planted_all_clean_no_accusations_and_no_errors() {
         let outcomes = |planted_wrong: usize, clean_wrong: usize, false_accusations| -> Vec<Outcome> {
-            (0..17)
+            (0..18)
                 .map(|n| {
-                    let planted = n < 14;
-                    let correct = if planted { n >= planted_wrong } else { n - 14 >= clean_wrong };
+                    let planted = n < 15;
+                    let correct = if planted { n >= planted_wrong } else { n - 15 >= clean_wrong };
                     Outcome {
                         id: n.to_string(),
                         planted,
@@ -366,7 +422,7 @@ mod tests {
         assert!(!passes(&outcomes(2, 0, 0)));
         assert!(!passes(&outcomes(0, 1, 0)));
         assert!(!passes(&outcomes(1, 0, 1)));
-        assert!(!passes(&outcomes(0, 0, 0)[..16]));
+        assert!(!passes(&outcomes(0, 0, 0)[..17]));
         let mut errored = outcomes(1, 0, 0);
         errored[0].error = Some("docker went away".into());
         assert!(!passes(&errored));

@@ -97,14 +97,23 @@ fn npm(NpmOptions { folder, json, allow_downloads }: NpmOptions) -> anyhow::Resu
 }
 
 /// Finds what the install downloads, a layer at a time, since one file or
-/// redirect can lead to another.
+/// redirect can lead to another. Checks both with and without environment
+/// variables set, so non-CI downloads are supplied too.
 fn supply_downloads(runner: &DockerRunner, project: &Project, all: &Factors) -> anyhow::Result<BTreeSet<String>> {
+    let plain: Factors = all.iter().filter(|f| matches!(f, Factor::Package(_))).cloned().collect();
+    let probes: Vec<&Factors> = if plain == *all { vec![all] } else { vec![all, &plain] };
     let mut tried = BTreeSet::new();
     let mut supplied = BTreeSet::new();
     for _ in 0..DOWNLOAD_ROUNDS {
-        let spec = RunSpec { project: project.clone(), all: all.clone(), enabled: all.clone(), token: TOKEN_A.into() };
-        let wanted: BTreeSet<String> =
-            runner.run(&spec)?.downloads.into_iter().filter(|url| !url.contains(TOKEN_A) && tried.insert(url.clone())).collect();
+        let mut wanted = BTreeSet::new();
+        for enabled in &probes {
+            let spec = RunSpec { project: project.clone(), all: all.clone(), enabled: (*enabled).clone(), token: TOKEN_A.into() };
+            for url in runner.run(&spec)?.downloads {
+                if !url.contains(TOKEN_A) && tried.insert(url.clone()) {
+                    wanted.insert(url);
+                }
+            }
+        }
         if wanted.is_empty() {
             break;
         }

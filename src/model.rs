@@ -22,6 +22,8 @@ pub enum Factor {
     /// The install path below `node_modules`. A package's own name can lie.
     Package(String),
     Env(String),
+    /// An environment variable that must be unset for the behaviour to appear.
+    EnvUnset(String),
 }
 
 pub type Factors = BTreeSet<Factor>;

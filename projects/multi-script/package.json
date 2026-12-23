@@ -1,0 +1,13 @@
+{
+  "name": "multi-script-sample",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@nestjs/core": "11.0.10",
+    "@swc/core": "1.10.16",
+    "bcrypt": "5.1.1",
+    "core-js": "3.40.0",
+    "esbuild": "0.25.0",
+    "sharp": "0.33.5"
+  }
+}

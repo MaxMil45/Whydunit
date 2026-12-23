@@ -13,6 +13,8 @@ use std::{
 
 const LIMITS: &str = "This covers one tested setup: Linux, a fake internet and fake secrets. \
                       It does not mean a package is safe.";
+/// Five or more writes or deletes inside one folder are shown as a single line.
+const GROUP_THRESHOLD: usize = 5;
 
 pub fn render(packages: &[Package], findings: &[Finding], influence: &BTreeMap<String, Influence>) -> String {
     if packages.is_empty() {
@@ -32,23 +34,22 @@ fn write_receipt(
     if findings.is_empty() {
         writeln!(text, "No reportable behaviour seen.\n")?;
     }
+    let entries = group_findings(findings);
     let mut named = BTreeSet::new();
     let mut unexplained = 0;
-    for finding in findings {
-        let (verb, what) = match &finding.behaviour {
-            Behaviour::Connect(host) => ("CONTACTS", host),
-            Behaviour::Read(path) => ("READS", path),
-            Behaviour::Write(path) => ("WRITES", path),
-            Behaviour::Delete(path) => ("DELETES", path),
-            Behaviour::Exec(path) => ("RUNS", path),
-        };
-        let verdict = match &finding.verdict {
+    for entry in entries {
+        let verdict = match entry.verdict {
             Verdict::Proven { .. } => "PROVEN",
             Verdict::Intermittent { .. } => "INTERMITTENT",
             Verdict::Inconclusive { .. } => "INCONCLUSIVE",
         };
-        writeln!(text, "{verb:<10}{:<46}{verdict}", printable(what))?;
-        match &finding.verdict {
+        let what = printable(&entry.what);
+        if what.len() >= 45 {
+            writeln!(text, "{:<10}{what}  {verdict}", entry.verb)?;
+        } else {
+            writeln!(text, "{:<10}{what:<46}{verdict}", entry.verb)?;
+        }
+        match entry.verdict {
             Verdict::Proven { causes } => {
                 for (n, cause) in causes.iter().enumerate() {
                     let label = if n == 0 { "Cause    " } else { "     or  " };
@@ -63,15 +64,15 @@ fn write_receipt(
                 }
             }
             Verdict::Intermittent { seen } => {
-                unexplained += 1;
+                unexplained += entry.count;
                 writeln!(text, "  Why       seen in only {seen} of {REPEATS} identical runs, so no cause is named")?;
             }
             Verdict::Inconclusive { reason } => {
-                unexplained += 1;
+                unexplained += entry.count;
                 writeln!(text, "  Why       {}", printable(reason))?;
             }
         }
-        if let Behaviour::Connect(host) = &finding.behaviour
+        if let Some(host) = entry.host
             && let Some(influence) = influence.get(host)
         {
             let words = match influence {
@@ -102,6 +103,93 @@ fn write_receipt(
     writeln!(text, "\n{LIMITS}")
 }
 
+struct Entry<'a> {
+    verb: &'static str,
+    what: String,
+    host: Option<&'a str>,
+    verdict: &'a Verdict,
+    count: usize,
+}
+
+/// Collapses large bursts of writes or deletes inside one folder (such as an
+/// unpacked browser cache) when they share the exact same verdict.
+fn group_findings(findings: &[Finding]) -> Vec<Entry<'_>> {
+    let mut groups: BTreeMap<(&'static str, String), Vec<(&Verdict, usize)>> = BTreeMap::new();
+    for finding in findings {
+        let Some((verb, folder)) = groupable(&finding.behaviour) else { continue };
+        let buckets = groups.entry((verb, folder)).or_default();
+        if let Some((_, count)) = buckets.iter_mut().find(|(v, _)| *v == &finding.verdict) {
+            *count += 1;
+        } else {
+            buckets.push((&finding.verdict, 1));
+        }
+    }
+
+    let mut emitted: BTreeMap<(&'static str, String), Vec<&Verdict>> = BTreeMap::new();
+    let mut entries = Vec::new();
+    for finding in findings {
+        if let Some((verb, folder)) = groupable(&finding.behaviour) {
+            let count = groups[&(verb, folder.clone())]
+                .iter()
+                .find(|(v, _)| *v == &finding.verdict)
+                .map_or(1, |(_, n)| *n);
+            if count >= GROUP_THRESHOLD {
+                let done = emitted.entry((verb, folder.clone())).or_default();
+                if done.iter().any(|v| *v == &finding.verdict) {
+                    continue;
+                }
+                done.push(&finding.verdict);
+                entries.push(Entry {
+                    verb,
+                    what: format!("{folder}/... ({count} files)"),
+                    host: None,
+                    verdict: &finding.verdict,
+                    count,
+                });
+                continue;
+            }
+        }
+        let (verb, what, host) = match &finding.behaviour {
+            Behaviour::Connect(host) => ("CONTACTS", host.as_str(), Some(host.as_str())),
+            Behaviour::Read(path) => ("READS", path.as_str(), None),
+            Behaviour::Write(path) => ("WRITES", path.as_str(), None),
+            Behaviour::Delete(path) => ("DELETES", path.as_str(), None),
+            Behaviour::Exec(path) => ("RUNS", path.as_str(), None),
+        };
+        entries.push(Entry { verb, what: what.to_owned(), host, verdict: &finding.verdict, count: 1 });
+    }
+    entries
+}
+
+fn groupable(behaviour: &Behaviour) -> Option<(&'static str, String)> {
+    match behaviour {
+        Behaviour::Write(path) => group_folder(path).map(|f| ("WRITES", f)),
+        Behaviour::Delete(path) => group_folder(path).map(|f| ("DELETES", f)),
+        _ => None,
+    }
+}
+
+/// Returns the shallowest folder under which many files can be summarised without
+/// hiding sensitive top-level locations like `/etc` or `/home/node/.bashrc`.
+fn group_folder(path: &str) -> Option<String> {
+    let rest = path.strip_prefix('/')?;
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    // Only ancestor directories (never the file name itself).
+    let dirs = &parts[..parts.len() - 1];
+    let depth = match dirs {
+        ["home", _, ".local", "share", _, ..] => 5,
+        ["home", _, ".cache" | ".config" | ".local", _, ..] => 4,
+        ["home", _, sub, ..] if !matches!(*sub, ".cache" | ".config" | ".local") => 3,
+        ["etc" | "usr" | "var" | "opt" | "bin" | "sbin" | "lib" | "root", _, ..] => 2,
+        [top, ..] if !matches!(*top, "home" | "etc" | "usr" | "var" | "opt" | "bin" | "sbin" | "lib" | "root") => 1,
+        _ => return None,
+    };
+    Some(format!("/{}", dirs[..depth].join("/")))
+}
+
 fn write_cause(text: &mut String, label: &str, cause: &Factors, packages: &[Package]) -> std::fmt::Result {
     let names: Vec<String> = cause
         .iter()
@@ -112,6 +200,7 @@ fn write_cause(text: &mut String, label: &str, cause: &Factors, packages: &[Pack
         .iter()
         .filter_map(|factor| match factor {
             Factor::Env(name) => Some(format!("{name} is set")),
+            Factor::EnvUnset(name) => Some(format!("{name} is not set")),
             Factor::Package(_) => None,
         })
         .collect();
@@ -129,7 +218,7 @@ fn write_cause(text: &mut String, label: &str, cause: &Factors, packages: &[Pack
 fn location(factor: &Factor) -> Option<&str> {
     match factor {
         Factor::Package(location) => Some(location),
-        Factor::Env(_) => None,
+        Factor::Env(_) | Factor::EnvUnset(_) => None,
     }
 }
 
@@ -259,5 +348,58 @@ This covers one tested setup: Linux, a fake internet and fake secrets. It does n
     fn control_characters_cannot_reach_the_terminal() {
         let text = receipt(&[finding(Behaviour::Write("/x\u{1b}[2J\n".into()), proven(&[&["a"]]))], None);
         assert!(!text.contains('\u{1b}') && text.contains("/x\\u{1b}[2J\\n"), "{text}");
+    }
+
+    #[test]
+    fn long_paths_keep_space_before_the_verdict() {
+        let path = "/home/node/.cache/Cypress/14.0.3/Cypress/vk_swiftshader_icd.json";
+        let text = receipt(&[finding(Behaviour::Write(path.into()), proven(&[&["a"]]))], None);
+        assert!(text.contains(&format!("{path}  PROVEN\n")), "{text}");
+    }
+
+    #[test]
+    fn bursts_of_writes_in_one_cache_folder_collapse() {
+        let findings: Vec<_> = (0..6)
+            .map(|n| finding(Behaviour::Write(format!("/home/node/.cache/Cypress/14.0.3/sub/file-{n}.js")), proven(&[&["a"]])))
+            .collect();
+        let text = receipt(&findings, None);
+        assert!(text.contains("WRITES    /home/node/.cache/Cypress/... (6 files)       PROVEN\n"), "{text}");
+        assert!(!text.contains("file-0.js"), "{text}");
+    }
+
+    #[test]
+    fn env_unset_reads_plainly() {
+        let cause = Factors::from([Factor::Package("a".into()), Factor::EnvUnset("CI".into())]);
+        let text = receipt(&[contact(Verdict::Proven { causes: vec![cause] })], None);
+        assert!(text.contains("  Only when CI is not set\n"), "{text}");
+    }
+
+    #[test]
+    fn small_sets_and_sensitive_roots_stay_expanded() {
+        let mut findings: Vec<_> = (0..4)
+            .map(|n| finding(Behaviour::Write(format!("/home/node/.cache/app/f{n}")), proven(&[&["a"]])))
+            .collect();
+        for n in 0..6 {
+            findings.push(finding(Behaviour::Write(format!("/home/node/.rc{n}")), proven(&[&["a"]])));
+            findings.push(finding(Behaviour::Write(format!("/etc/conf{n}")), proven(&[&["a"]])));
+        }
+        let text = receipt(&findings, None);
+        assert!(text.contains("/home/node/.cache/app/f3"), "{text}");
+        assert!(text.contains("/home/node/.rc5"), "{text}");
+        assert!(text.contains("/etc/conf5"), "{text}");
+        assert!(!text.contains("files)"), "{text}");
+    }
+
+    #[test]
+    fn different_causes_or_verbs_in_the_same_folder_do_not_merge() {
+        let mut findings = Vec::new();
+        for n in 0..5 {
+            findings.push(finding(Behaviour::Write(format!("/home/node/.cache/app/w{n}")), proven(&[&["a"]])));
+            findings.push(finding(Behaviour::Delete(format!("/home/node/.cache/app/d{n}")), proven(&[&["a"]])));
+            findings.push(finding(Behaviour::Write(format!("/home/node/.cache/app/b{n}")), proven(&[&["b"]])));
+        }
+        let text = receipt(&findings, None);
+        assert_eq!(text.matches("WRITES    /home/node/.cache/app/... (5 files)").count(), 2, "{text}");
+        assert_eq!(text.matches("DELETES   /home/node/.cache/app/... (5 files)").count(), 1, "{text}");
     }
 }
