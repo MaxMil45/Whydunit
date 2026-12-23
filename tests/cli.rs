@@ -15,7 +15,7 @@ fn says_when_docker_is_not_running() {
 
 #[test]
 fn explains_usage() {
-    for args in [&[][..], &["nope"], &["gate", "--only"]] {
+    for args in [&[][..], &["nope"], &["gate", "--only"], &["npm", "--json"], &["npm", "a", "b"], &["npm", "--nope"]] {
         let (code, message) = whydunit(args);
         assert_eq!(code, Some(2));
         assert!(message.contains("Usage: whydunit npm [folder]"), "{message}");

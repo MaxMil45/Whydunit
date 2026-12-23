@@ -53,6 +53,8 @@ pub struct RunResult {
     pub uncaptured: bool,
     /// Whole requests received by the fake internet, by host.
     pub payloads: BTreeMap<String, Vec<Vec<u8>>>,
+    /// Addresses the code tried to download from.
+    pub downloads: BTreeSet<String>,
 }
 
 pub trait Runner: Sync {

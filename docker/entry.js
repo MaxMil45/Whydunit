@@ -14,7 +14,8 @@ for (const location of config.disabled_packages) {
   const manifest = path.join('/work/node_modules', location, 'package.json');
   const contents = JSON.parse(fs.readFileSync(manifest, 'utf8'));
   delete contents.scripts;
-  contents.gypfile = false; // npm otherwise builds any package with a binding.gyp
+  // npm builds any package with a binding.gyp, unless it has its own install script.
+  if (fs.existsSync(path.join(path.dirname(manifest), 'binding.gyp'))) contents.scripts = { install: 'true' };
   fs.writeFileSync(manifest, JSON.stringify(contents));
 }
 

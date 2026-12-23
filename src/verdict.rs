@@ -66,7 +66,7 @@ pub fn investigate(runner: &dyn Runner, project: &Project, all: &Factors, token:
         let seen = if seen.is_empty() { "nothing reportable".into() } else { seen.into_iter().collect::<Vec<_>>().join(", ") };
         bail!(
             "this project fails before anything is changed, so a missing behaviour would prove nothing. \
-             A script may need a real download, which the fake internet cannot supply. Seen, but not explained: {seen}"
+             A script may need a real download, which the fake internet cannot supply; try --allow-downloads. Seen, but not explained: {seen}"
         );
     }
     let quiet = lab.repeat(&Factors::new())?;
@@ -159,22 +159,19 @@ impl Lab<'_> {
             self.confirmations.insert(enabled.clone(), runs);
         }
         let runs = &self.confirmations[enabled];
-        let set = describe(enabled);
+        let set = if enabled.is_empty() { "everything switched off".into() } else { format!("only {} enabled", describe(enabled)) };
         // A run that broke proves nothing by staying silent.
         if runs.iter().any(|run| !run.completed || (!present && run.exit_code != exit_code)) {
-            return Ok(Some(format!("with only {set} enabled, the install did not finish normally")));
+            return Ok(Some(format!("with {set}, the install did not finish normally")));
         }
         let seen = runs.iter().filter(|run| run.behaviours.contains(behaviour)).count();
         let expected = if present { REPEATS } else { 0 };
         Ok((seen != expected)
-            .then(|| format!("with only {set} enabled, it was seen in {seen}/{REPEATS} runs, not {expected}/{REPEATS}")))
+            .then(|| format!("with {set}, it was seen in {seen}/{REPEATS} runs, not {expected}/{REPEATS}")))
     }
 }
 
 fn describe(factors: &Factors) -> String {
-    if factors.is_empty() {
-        return "nothing".into();
-    }
     let names: Vec<_> = factors
         .iter()
         .map(|factor| match factor {

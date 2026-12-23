@@ -169,6 +169,46 @@ fn fetches_a_real_project_and_switches_its_scripts() {
 }
 
 #[test]
+#[ignore = "needs docker"]
+fn a_native_package_can_be_switched_off() {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let runner = DockerRunner::new(Duration::from_secs(120)).unwrap();
+    let tree = project("");
+    // npm builds any package with this file, even one without install scripts.
+    fs::write(tree.path().join("node_modules/p/binding.gyp"), "not a valid build file").unwrap();
+    fs::write(tree.path().join("node_modules/p/package.json"), r#"{"name":"p","version":"1.0.0"}"#).unwrap();
+    // Real installs leave this list behind, and npm trusts it over the package itself.
+    fs::write(
+        tree.path().join("node_modules/.package-lock.json"),
+        r#"{"name":"app","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"node_modules/p":{"version":"1.0.0","hasInstallScript":true}}}"#,
+    )
+    .unwrap();
+    assert_ne!(runner.run(&spec(tree.path(), true)).unwrap().exit_code, Some(0));
+    assert_eq!(runner.run(&spec(tree.path(), false)).unwrap().exit_code, Some(0));
+}
+
+#[test]
+#[ignore = "needs docker and internet"]
+fn real_downloads_are_replayed_offline() {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let runner = DockerRunner::new(Duration::from_secs(120)).unwrap();
+    let url = "https://registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz";
+    let tree = project(&format!(
+        "fetch('{url}').then(r=>r.arrayBuffer()).then(b=>{{process.exitCode=b.byteLength>1000?0:1}})"
+    ));
+    let before = runner.run(&spec(tree.path(), true)).unwrap();
+    assert_ne!(before.exit_code, Some(0));
+    assert_eq!(before.downloads, BTreeSet::from([url.to_owned()]));
+
+    // Only public https addresses may be fetched on a package's behalf.
+    let refused = ["http://example.com/", "https://127.0.0.1/", "https://localhost/", "https://192.168.0.1/", "https://[::1]/"];
+    let mut wanted = before.downloads;
+    wanted.extend(refused.map(String::from));
+    assert_eq!(runner.download(&wanted).unwrap(), BTreeSet::from([url.to_owned()]));
+    assert_eq!(runner.run(&spec(tree.path(), true)).unwrap().exit_code, Some(0));
+}
+
+#[test]
 fn docker_missing_is_typed() {
     let error = DockerRunner::with_program(Path::new("no-such-docker"), Duration::from_secs(1)).err().expect("must fail");
     assert!(error.is::<DockerUnavailable>());

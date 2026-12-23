@@ -31,6 +31,21 @@ dns.on('message', (query, peer) => {
   dns.send(Buffer.concat(parts), peer.port, peer.address);
 });
 
+// Real files fetched earlier, as `<batch>/index.json` beside the files themselves.
+const downloads = new Map();
+for (const batch of fs.existsSync('/downloads') ? fs.readdirSync('/downloads') : []) {
+  const index = JSON.parse(fs.readFileSync(`/downloads/${batch}/index.json`, 'utf8'));
+  for (const [url, saved] of Object.entries(index)) downloads.set(url, { ...saved, file: `/downloads/${batch}/${saved.file}` });
+}
+
+function answer(request, response, url) {
+  const saved = downloads.get(url);
+  if (!saved || !['GET', 'HEAD'].includes(request.method)) return response.end('ok');
+  response.writeHead(saved.status, { ...saved.headers, 'content-length': fs.statSync(saved.file).size });
+  if (request.method === 'HEAD') return response.end();
+  fs.createReadStream(saved.file).pipe(response);
+}
+
 function record(request, response) {
   const chunks = [];
   let ended = false;
@@ -46,8 +61,9 @@ function record(request, response) {
       head.push(`${request.rawHeaders[i]}: ${request.rawHeaders[i + 1]}`);
     }
     const whole = Buffer.concat([Buffer.from(head.join('\n') + '\n\n'), ...chunks]);
-    emit({ kind: 'http', host, request_b64: whole.toString('base64') });
-    response.end('ok');
+    const url = `${request.socket.encrypted ? 'https' : 'http'}://${host}${request.url}`;
+    emit({ kind: 'http', host, method: request.method, url, request_b64: whole.toString('base64') });
+    answer(request, response, url);
   });
 }
 

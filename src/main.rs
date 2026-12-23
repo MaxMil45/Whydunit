@@ -1,6 +1,6 @@
 use anyhow::{Context, bail};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -10,21 +10,22 @@ use std::{
 use whydunit::{
     docker::DockerRunner,
     gate::{ENVIRONMENT, Outcome, conclude, passes, run_scenario},
-    model::{Factor, Factors, RunResult, RunSpec, Runner},
+    influence::TOKEN_A,
+    model::{Factor, Factors, Project, RunResult, RunSpec, Runner},
     receipt::render,
 };
 
-const USAGE: &str = "Usage: whydunit npm [folder] [--json <file>]\n       whydunit gate [--only <id>]";
+const USAGE: &str = "Usage: whydunit npm [folder] [--allow-downloads] [--json <file>]\n       whydunit gate [--only <id>]";
+/// Real installs can compile code or unpack a whole browser.
+const REAL_RUN_LIMIT: Duration = Duration::from_secs(600);
+const DOWNLOAD_ROUNDS: usize = 8;
 const RUN_LIMIT: Duration = Duration::from_secs(120);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
-        ["npm"] => npm(".", None),
-        ["npm", "--json", file] => npm(".", Some(file)),
-        ["npm", folder] if !folder.starts_with('-') => npm(folder, None),
-        ["npm", folder, "--json", file] => npm(folder, Some(file)),
+        ["npm", ref rest @ ..] => NpmOptions::parse(rest).context(USAGE).and_then(npm),
         ["gate"] => gate(None),
         ["gate", "--only", id] => gate(Some(id)),
         _ => Err(anyhow::anyhow!(USAGE)),
@@ -39,29 +40,80 @@ fn main() -> ExitCode {
     }
 }
 
+struct NpmOptions<'a> {
+    folder: &'a str,
+    json: Option<&'a str>,
+    allow_downloads: bool,
+}
+
+impl<'a> NpmOptions<'a> {
+    fn parse(args: &[&'a str]) -> Option<Self> {
+        let mut options = Self { folder: ".", json: None, allow_downloads: false };
+        let mut args = args.iter().copied();
+        let mut folder = None;
+        while let Some(arg) = args.next() {
+            match arg {
+                "--allow-downloads" => options.allow_downloads = true,
+                "--json" => options.json = Some(args.next()?),
+                _ if arg.starts_with('-') || folder.is_some() => return None,
+                _ => folder = Some(arg),
+            }
+        }
+        options.folder = folder.unwrap_or(".");
+        Some(options)
+    }
+}
+
 /// Succeeds whenever the investigation finished, whatever it found.
-fn npm(folder: &str, json: Option<&str>) -> anyhow::Result<bool> {
-    let runner = DockerRunner::new(RUN_LIMIT)?;
+fn npm(NpmOptions { folder, json, allow_downloads }: NpmOptions) -> anyhow::Result<bool> {
+    let runner = DockerRunner::new(REAL_RUN_LIMIT)?;
     eprintln!("Downloading packages without running them...");
     let fetched = runner.fetch(Path::new(folder))?;
     let packages = &fetched.packages;
     let mut findings = Vec::new();
     let mut influence = BTreeMap::new();
+    let mut downloaded = BTreeSet::new();
     if !packages.is_empty() {
         eprintln!("{} packages run code during install. Experimenting...", packages.len());
         let mut factors: Factors = packages.iter().map(|p| Factor::Package(p.location.clone())).collect();
         factors.extend(ENVIRONMENT.iter().map(|name| Factor::Env((*name).into())));
+        if allow_downloads {
+            downloaded = supply_downloads(&runner, &fetched.project(), &factors)?;
+        }
         let counted = Counted { runner: &runner, count: AtomicUsize::new(0) };
         let result = conclude(&counted, &fetched.project(), &factors, &mut findings, &mut influence);
         eprintln!();
         result?;
     }
     print!("{}", render(packages, &findings, &influence));
+    if !downloaded.is_empty() {
+        println!("The fake internet replayed {} real downloads.", downloaded.len());
+    }
     if let Some(file) = json {
-        let report = serde_json::json!({ "packages": packages, "findings": findings, "influence": influence });
+        let report = serde_json::json!({ "packages": packages, "findings": findings, "influence": influence, "downloads": downloaded });
         fs::write(file, serde_json::to_vec_pretty(&report)?).with_context(|| format!("could not write {file}"))?;
     }
     Ok(true)
+}
+
+/// Finds what the install downloads, a layer at a time, since one file or
+/// redirect can lead to another.
+fn supply_downloads(runner: &DockerRunner, project: &Project, all: &Factors) -> anyhow::Result<BTreeSet<String>> {
+    let mut tried = BTreeSet::new();
+    let mut supplied = BTreeSet::new();
+    for _ in 0..DOWNLOAD_ROUNDS {
+        let spec = RunSpec { project: project.clone(), all: all.clone(), enabled: all.clone(), token: TOKEN_A.into() };
+        let wanted: BTreeSet<String> =
+            runner.run(&spec)?.downloads.into_iter().filter(|url| !url.contains(TOKEN_A) && tried.insert(url.clone())).collect();
+        if wanted.is_empty() {
+            break;
+        }
+        for url in &wanted {
+            eprintln!("Downloading {}", url.escape_debug());
+        }
+        supplied.extend(runner.download(&wanted)?);
+    }
+    Ok(supplied)
 }
 
 /// Shows progress as experiments finish.

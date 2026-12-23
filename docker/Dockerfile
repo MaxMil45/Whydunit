@@ -14,6 +14,6 @@ RUN mkdir -p /opt/whydunit/ca/private && cd /opt/whydunit/ca \
     && cp ca.pem /usr/local/share/ca-certificates/whydunit.crt && update-ca-certificates >/dev/null
 ENV npm_config_update_notifier=false npm_config_audit=false npm_config_fund=false \
     NODE_EXTRA_CA_CERTS=/opt/whydunit/ca/ca.pem npm_config_nodedir=/usr/local
-COPY sink.js entry.js fetch.js /opt/whydunit/
+COPY sink.js entry.js fetch.js download.js /opt/whydunit/
 RUN mkdir -p /input /work /out && chown node:node /work /out
 WORKDIR /work

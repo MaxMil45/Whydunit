@@ -12,7 +12,7 @@ use anyhow::{Context, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -24,6 +24,7 @@ use tempfile::TempDir;
 
 pub const IMAGE: &str = "whydunit-runner:1";
 const SINK_START_LIMIT: Duration = Duration::from_secs(30);
+const DOWNLOADS: &str = "downloads";
 const FETCH_LIMIT: Duration = Duration::from_secs(600);
 /// Nothing else is copied, so tokens in `.npmrc` or `.env` stay on the host.
 const PROJECT_FILES: [&str; 2] = ["package.json", "package-lock.json"];
@@ -44,7 +45,7 @@ impl std::error::Error for DockerUnavailable {}
 pub struct DockerRunner {
     program: PathBuf,
     timeout: Duration,
-    /// Holds the DNS settings mounted into every container.
+    /// Holds the DNS settings and replayed downloads mounted into containers.
     settings: TempDir,
     next_id: AtomicU64,
 }
@@ -56,7 +57,7 @@ enum SinkEvent {
     /// Traffic arrived that could not be read.
     Unread,
     Dns { host: String },
-    Http { host: String, request_b64: String },
+    Http { host: String, method: String, url: String, request_b64: String },
 }
 
 #[derive(Deserialize)]
@@ -88,6 +89,7 @@ impl DockerRunner {
         answers(&["container", "prune", "--force", "--filter", "label=whydunit=1", "--filter", "until=10m"]);
         answers(&["image", "prune", "--all", "--force", "--filter", "label=whydunit-project=1", "--filter", "until=24h"]);
         let settings = tempfile::tempdir()?;
+        fs::create_dir(settings.path().join(DOWNLOADS))?;
         fs::write(settings.path().join("resolv.conf"), "nameserver 127.0.0.1\n")?;
         Ok(Self { program: program.to_owned(), timeout, settings, next_id: AtomicU64::new(0) })
     }
@@ -141,6 +143,27 @@ impl DockerRunner {
         let image = format!("whydunit-project:{}", container.name);
         self.docker(&["commit", "--change", "LABEL whydunit-project=1", &container.name, &image])?;
         Ok(Fetched { runner: self, image, packages })
+    }
+
+    /// Fetches public files once, so that every later run is given the same copy.
+    /// Returns the addresses that answered. No headers or bodies are passed on.
+    pub fn download(&self, wanted: &BTreeSet<String>) -> anyhow::Result<BTreeSet<String>> {
+        let store = self.settings.path().join(DOWNLOADS);
+        let batch = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
+        let options = ["--cap-drop", "ALL", "--user", "node"];
+        let container = self.create(IMAGE, "download", &options, "/opt/whydunit/download.js", FETCH_LIMIT)?;
+        let folder = tempfile::tempdir()?;
+        let list = folder.path().join("urls.json");
+        fs::write(&list, serde_json::to_vec(wanted)?)?;
+        self.docker(&["cp", path(&list)?, &format!("{}:/input/urls.json", container.name)])?;
+        container.start()?;
+        if !container.finishes_within(FETCH_LIMIT)? {
+            bail!("a download took too long");
+        }
+        self.docker(&["cp", &format!("{}:/out", container.name), path(&store.join(&batch))?])?;
+        let index = fs::read(store.join(&batch).join("index.json")).context("the download step failed")?;
+        let answered: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&index)?;
+        Ok(answered.into_keys().collect())
     }
 }
 
@@ -224,7 +247,8 @@ impl Drop for Container<'_> {
 impl Runner for DockerRunner {
     fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
         let resolv = format!("{}:/etc/resolv.conf:ro", path(&self.settings.path().join("resolv.conf"))?);
-        let options = ["--network", "none", "-v", &resolv];
+        let downloads = format!("{}:/downloads:ro", path(&self.settings.path().join(DOWNLOADS))?);
+        let options = ["--network", "none", "-v", &resolv, "-v", &downloads];
         let sink = self.create(IMAGE, "sink", &options, "/opt/whydunit/sink.js", self.timeout)?;
         sink.start()?;
         let deadline = Instant::now() + SINK_START_LIMIT;
@@ -329,7 +353,10 @@ fn collect(output: &Path, events: Vec<SinkEvent>) -> anyhow::Result<RunResult> {
             SinkEvent::Dns { host } => {
                 result.behaviours.insert(normalise(Behaviour::Connect(host)));
             }
-            SinkEvent::Http { host, request_b64 } => {
+            SinkEvent::Http { host, method, url, request_b64 } => {
+                if method == "GET" {
+                    result.downloads.insert(url);
+                }
                 result.payloads.entry(host.clone()).or_default().push(STANDARD.decode(request_b64)?);
                 result.behaviours.insert(normalise(Behaviour::Connect(host)));
             }
