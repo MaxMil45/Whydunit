@@ -61,6 +61,9 @@ pub fn investigate(runner: &dyn Runner, tree: &Path, all: &Factors, token: &str)
     if baseline.iter().any(|run| !run.completed || run.exit_code != exit_code) {
         bail!("this project has no stable baseline: identical runs finished differently");
     }
+    if exit_code != Some(0) {
+        bail!("this project fails before anything is changed, so a missing behaviour would prove nothing");
+    }
     let quiet = lab.repeat(&Factors::new())?;
     if quiet.iter().any(|run| !run.completed) {
         bail!("the project did not finish with every factor switched off");
@@ -299,6 +302,12 @@ mod tests {
         let error = check(|on, nth| done(i32::from(on.len() == 8 && nth == 4), false)).unwrap_err();
         assert!(error.to_string().contains("no stable baseline"), "{error}");
         assert!(check(|_, _| RunResult::default()).is_err());
+    }
+
+    #[test]
+    fn a_project_that_always_fails_is_refused() {
+        let error = check(|on, _| done(1, on.contains(&p(1)))).unwrap_err();
+        assert!(error.to_string().contains("fails before anything is changed"), "{error}");
     }
 
     #[test]

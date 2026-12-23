@@ -19,6 +19,7 @@ pub enum Behaviour {
 /// Something an experiment can switch on or off.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Factor {
+    /// The install path below `node_modules`. A package's own name can lie.
     Package(String),
     Env(String),
 }
@@ -39,7 +40,9 @@ pub struct RunResult {
     pub completed: bool,
     pub exit_code: Option<i32>,
     pub behaviours: BTreeSet<Behaviour>,
-    /// Request bodies received by the fake internet, by host.
+    /// True when something was sent that the fake internet could not record.
+    pub uncaptured: bool,
+    /// Whole requests received by the fake internet, by host.
     pub payloads: BTreeMap<String, Vec<Vec<u8>>>,
 }
 

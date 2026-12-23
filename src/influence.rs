@@ -1,7 +1,7 @@
 //! Tests whether a secret affects what is sent, by swapping one fake for another.
 
 use crate::{
-    model::{Factors, RunSpec, Runner},
+    model::{Behaviour, Factors, RunResult, RunSpec, Runner},
     verdict::{REPEATS, run_all},
 };
 use base64::{
@@ -24,7 +24,7 @@ pub enum Influence {
     Inconclusive,
 }
 
-/// Each outer item is one run's request bodies to a single host.
+/// Each outer item is one run's requests to a single host.
 pub fn judge(a: &[Vec<Vec<u8>>], b: &[Vec<Vec<u8>>], token_a: &str, token_b: &str) -> Influence {
     let only = |runs: &[Vec<Vec<u8>>], own: &str, other: &str| {
         let has = |run: &Vec<Vec<u8>>, token| run.iter().any(|body| contains_token(body, token));
@@ -51,21 +51,42 @@ pub fn test_influence(runner: &dyn Runner, tree: &Path, all: &Factors) -> anyhow
         })
         .collect();
     let runs = run_all(runner, &specs)?;
-    let finished = runs.iter().all(|run| run.completed);
-    let hosts: BTreeSet<_> = runs.iter().flat_map(|run| run.payloads.keys()).collect();
-    let judge_host = |host: &String| {
-        if !finished {
-            return Influence::Inconclusive;
-        }
-        let bodies = |first: usize| -> Vec<_> {
-            runs.iter().skip(first).step_by(2).map(|run| run.payloads.get(host).cloned().unwrap_or_default()).collect()
-        };
-        judge(&bodies(0), &bodies(1), TOKEN_A, TOKEN_B)
-    };
-    Ok(hosts.into_iter().map(|host| (host.clone(), judge_host(host))).collect())
+    let hosts: BTreeSet<&String> = runs.iter().flat_map(contacted).collect();
+    Ok(hosts.into_iter().map(|host| (host.clone(), judge_host(host, &runs))).collect())
 }
 
-/// The bodies every run sent, ignoring order, or `None` if the runs differ.
+fn contacted(run: &RunResult) -> impl Iterator<Item = &String> {
+    let named = run.behaviours.iter().filter_map(|behaviour| match behaviour {
+        Behaviour::Connect(host) => Some(host),
+        _ => None,
+    });
+    named.chain(run.payloads.keys())
+}
+
+/// `runs` alternates between the two tokens, starting with token A.
+fn judge_host(host: &String, runs: &[RunResult]) -> Influence {
+    if runs.iter().any(|run| !run.completed) {
+        return Influence::Inconclusive;
+    }
+    // A host used with every run of one token and never with the other was chosen by it.
+    let used: Vec<bool> = runs.iter().map(|run| contacted(run).any(|name| name == host)).collect();
+    if [0, 1].iter().any(|parity| used.iter().enumerate().all(|(n, used)| *used == (n % 2 == *parity))) {
+        let token_found = [TOKEN_A, TOKEN_B].iter().any(|token| contains_token(host.as_bytes(), &token.to_lowercase()));
+        return Influence::Influences { token_found };
+    }
+    let bodies = |first: usize| -> Vec<_> {
+        runs.iter().skip(first).step_by(2).map(|run| run.payloads.get(host).cloned().unwrap_or_default()).collect()
+    };
+    match judge(&bodies(0), &bodies(1), TOKEN_A, TOKEN_B) {
+        // Seeing no change means nothing unless everything sent was recorded.
+        Influence::NotObserved if runs.iter().any(|run| run.uncaptured || !run.payloads.contains_key(host)) => {
+            Influence::Inconclusive
+        }
+        verdict => verdict,
+    }
+}
+
+/// What every run sent, ignoring order, or `None` if the runs differ.
 fn constant(runs: &[Vec<Vec<u8>>]) -> Option<Vec<Vec<u8>>> {
     let mut sorted = runs.iter().map(|run| {
         let mut run = run.clone();
@@ -104,7 +125,6 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::RunResult;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -186,6 +206,53 @@ mod tests {
         ];
         assert_eq!(found, BTreeMap::from(expected));
         assert_eq!(fake.0.into_inner(), 10);
+    }
+
+    fn influence_of(run: impl Fn(&str) -> RunResult + Sync) -> BTreeMap<String, Influence> {
+        struct Script<F>(F);
+        impl<F: Fn(&str) -> RunResult + Sync> Runner for Script<F> {
+            fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
+                Ok(RunResult { completed: true, ..(self.0)(&spec.token) })
+            }
+        }
+        test_influence(&Script(run), Path::new("."), &Factors::new()).unwrap()
+    }
+
+    fn contacting(host: &str) -> RunResult {
+        RunResult { behaviours: BTreeSet::from([Behaviour::Connect(host.into())]), ..Default::default() }
+    }
+
+    #[test]
+    fn a_contact_with_no_recorded_content_is_inconclusive() {
+        let found = influence_of(|_| contacting("https.test"));
+        assert_eq!(found, BTreeMap::from([("https.test".into(), Influence::Inconclusive)]));
+    }
+
+    #[test]
+    fn a_token_in_the_host_name_is_found() {
+        let found = influence_of(|token| contacting(&format!("{}.dns.test", token.to_lowercase())));
+        assert_eq!(found.len(), 2);
+        assert!(found.values().all(|i| *i == Influence::Influences { token_found: true }), "{found:?}");
+    }
+
+    #[test]
+    fn a_host_chosen_by_the_token_is_influence() {
+        let found = influence_of(|token| contacting(if token == TOKEN_A { "one.test" } else { "two.test" }));
+        assert_eq!(found.len(), 2);
+        assert!(found.values().all(|i| *i == Influence::Influences { token_found: false }), "{found:?}");
+    }
+
+    #[test]
+    fn silence_is_not_evidence_when_something_was_not_captured() {
+        let run = |uncaptured| {
+            influence_of(move |_| RunResult {
+                uncaptured,
+                payloads: BTreeMap::from([("x.test".into(), vec![b"hi".to_vec()])]),
+                ..contacting("x.test")
+            })["x.test"]
+        };
+        assert_eq!(run(false), Influence::NotObserved);
+        assert_eq!(run(true), Influence::Inconclusive);
     }
 
     #[test]

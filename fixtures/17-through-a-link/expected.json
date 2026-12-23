@@ -1,0 +1,17 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Write": "/home/node/.bashrc"
+      },
+      "causes": [
+        [
+          {
+            "Package": "linker"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {}
+}

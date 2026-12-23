@@ -1,5 +1,4 @@
 {
-  "env": [],
   "findings": [
     {
       "behaviour": {
@@ -8,7 +7,7 @@
       "causes": [
         [
           {
-            "Package": "level-three"
+            "Package": "level-one/node_modules/level-two/node_modules/level-three"
           }
         ]
       ]

@@ -29,7 +29,13 @@ const server = http.createServer((request, response) => {
   request.on('data', (chunk) => chunks.push(chunk));
   request.on('end', () => {
     const host = (request.headers.host || '').replace(/:\d+$/, '').toLowerCase();
-    emit({ kind: 'http', host, body_b64: Buffer.concat(chunks).toString('base64') });
+    // A secret can travel in the address or a header, so keep the whole request.
+    const head = [`${request.method} ${request.url}`];
+    for (let i = 0; i < request.rawHeaders.length; i += 2) {
+      head.push(`${request.rawHeaders[i]}: ${request.rawHeaders[i + 1]}`);
+    }
+    const whole = Buffer.concat([Buffer.from(head.join('\n') + '\n\n'), ...chunks]);
+    emit({ kind: 'http', host, request_b64: whole.toString('base64') });
     response.end('ok');
   });
 });

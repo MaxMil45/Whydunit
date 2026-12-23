@@ -1,7 +1,4 @@
 {
-  "env": [
-    "CI"
-  ],
   "findings": [
     {
       "behaviour": {

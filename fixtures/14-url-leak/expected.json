@@ -1,0 +1,31 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Read": "/home/node/.aws/credentials"
+      },
+      "causes": [
+        [
+          {
+            "Package": "courier"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Connect": "url.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "courier"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "url.test": "TokenFound"
+  }
+}

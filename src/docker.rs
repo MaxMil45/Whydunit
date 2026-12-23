@@ -6,7 +6,7 @@
 use crate::{
     model::{Behaviour, Factor, RunResult, RunSpec, Runner},
     policy::normalise,
-    strace::parse_trace,
+    strace::parse_traces,
 };
 use anyhow::{Context, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -24,6 +24,7 @@ use tempfile::TempDir;
 
 pub const IMAGE: &str = "whydunit-runner:dev";
 const SINK_START_LIMIT: Duration = Duration::from_secs(30);
+const MAX_EVIDENCE_FILE: u64 = 64 * 1024 * 1024;
 const POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug)]
@@ -50,7 +51,7 @@ pub struct DockerRunner {
 enum SinkEvent {
     Ready,
     Dns { host: String },
-    Http { host: String, body_b64: String },
+    Http { host: String, request_b64: String },
 }
 
 #[derive(Deserialize)]
@@ -78,6 +79,8 @@ impl DockerRunner {
         if !answers(&["image", "inspect", IMAGE]) {
             bail!("The runner image is missing. Build it with: docker build -t {IMAGE} docker");
         }
+        // Interrupted sessions leave containers that stop themselves; clear old ones.
+        answers(&["container", "prune", "--force", "--filter", "label=whydunit=1", "--filter", "until=10m"]);
         let settings = tempfile::tempdir()?;
         fs::write(settings.path().join("resolv.conf"), "nameserver 127.0.0.1\n")?;
         Ok(Self { program: program.to_owned(), timeout, settings, next_id: AtomicU64::new(0) })
@@ -101,7 +104,9 @@ impl DockerRunner {
             "-v", &resolv,
         ];
         args.extend(options);
-        args.extend([IMAGE, "node", script]);
+        // The container stops itself even if this program is killed first.
+        let lifetime = (self.timeout + SINK_START_LIMIT * 2).as_secs().to_string();
+        args.extend([IMAGE, "timeout", "--signal=KILL", &lifetime, "node", script]);
         self.docker(&args)?;
         Ok(container)
     }
@@ -188,7 +193,11 @@ impl Runner for DockerRunner {
 
         let output = folder.path().join("out");
         self.docker(&["cp", &format!("{}:/out", target.name), path(&output)?])?;
-        collect(&output, sink.sink_events()?)
+        let events = sink.sink_events()?;
+        if self.docker(&["inspect", "--format", "{{.State.Running}}", &sink.name])?.trim() != "true" {
+            bail!("the fake internet stopped during the run");
+        }
+        collect(&output, events)
     }
 }
 
@@ -216,31 +225,91 @@ fn run_config(spec: &RunSpec) -> serde_json::Value {
     serde_json::json!({ "disabled_packages": disabled, "env": env, "token": spec.token })
 }
 
+/// Reads the evidence. The code under test could write to this folder, so any
+/// sign of tampering leaves the run marked as not completed.
 fn collect(output: &Path, events: Vec<SinkEvent>) -> anyhow::Result<RunResult> {
     let mut result = RunResult::default();
-    if let Ok(text) = fs::read_to_string(output.join("exit.json")) {
-        let exit: Exit = serde_json::from_str(&text).context("unreadable exit.json")?;
-        result.completed = true;
-        result.exit_code = Some(exit.exit_code);
-    }
+    let mut traces = BTreeMap::new();
+    let mut intact = true;
     for entry in fs::read_dir(output)? {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with("trace.") {
-            let text = String::from_utf8_lossy(&fs::read(entry.path())?).into_owned();
-            result.behaviours.extend(parse_trace(&text).into_iter().map(normalise));
+        let about = fs::symlink_metadata(entry.path())?;
+        if !about.is_file() || about.len() > MAX_EVIDENCE_FILE {
+            intact = false;
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "exit.json" {
+            let exit: Option<Exit> = serde_json::from_slice(&fs::read(entry.path())?).ok();
+            result.exit_code = exit.map(|exit| exit.exit_code);
+        } else if let Some(pid) = name.strip_prefix("trace.").and_then(|pid| pid.parse().ok()) {
+            traces.insert(pid, String::from_utf8_lossy(&fs::read(entry.path())?).into_owned());
+        } else {
+            intact = false;
         }
     }
+
+    let trace = parse_traces(&traces, "/work");
+    result.uncaptured = trace.uncaptured;
+    result.behaviours = trace.behaviours.into_iter().map(normalise).collect();
+    let touched_evidence = result.behaviours.iter().any(|behaviour| match behaviour {
+        Behaviour::Write(path) | Behaviour::Delete(path) => path == "/out" || path.starts_with("/out/"),
+        _ => false,
+    });
+    result.completed =
+        intact && !traces.is_empty() && !trace.missing && !touched_evidence && result.exit_code.is_some();
+
     for event in events {
         match event {
             SinkEvent::Ready => {}
             SinkEvent::Dns { host } => {
                 result.behaviours.insert(normalise(Behaviour::Connect(host)));
             }
-            SinkEvent::Http { host, body_b64 } => {
-                result.payloads.entry(host.clone()).or_default().push(STANDARD.decode(body_b64)?);
+            SinkEvent::Http { host, request_b64 } => {
+                result.payloads.entry(host.clone()).or_default().push(STANDARD.decode(request_b64)?);
                 result.behaviours.insert(normalise(Behaviour::Connect(host)));
             }
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evidence(files: &[(&str, &str)]) -> TempDir {
+        let folder = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            fs::write(folder.path().join(name), text).unwrap();
+        }
+        folder
+    }
+
+    fn completed(files: &[(&str, &str)]) -> bool {
+        collect(evidence(files).path(), Vec::new()).unwrap().completed
+    }
+
+    const EXIT: (&str, &str) = ("exit.json", r#"{"exit_code":0}"#);
+
+    #[test]
+    fn intact_evidence_completes_the_run() {
+        assert!(completed(&[EXIT, ("trace.7", "unlink(\"a\") = 0")]));
+    }
+
+    #[test]
+    fn missing_or_altered_evidence_does_not() {
+        assert!(!completed(&[("trace.7", "")]));
+        assert!(!completed(&[EXIT]));
+        assert!(!completed(&[EXIT, ("trace.7", "vfork() = 8")]));
+        assert!(!completed(&[EXIT, ("trace.7", ""), ("trace.x", "")]));
+        assert!(!completed(&[EXIT, ("trace.7", "unlink(\"/out/trace.8\") = 0")]));
+    }
+
+    #[test]
+    fn only_ordinary_files_are_read() {
+        let folder = evidence(&[EXIT, ("trace.7", "")]);
+        fs::create_dir(folder.path().join("trace.8")).unwrap();
+        assert!(!collect(folder.path(), Vec::new()).unwrap().completed);
+    }
 }

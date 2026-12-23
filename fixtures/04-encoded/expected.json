@@ -1,5 +1,4 @@
 {
-  "env": [],
   "findings": [
     {
       "behaviour": {
@@ -27,6 +26,6 @@
     }
   ],
   "influence": {
-    "encoded.test": "Influences"
+    "encoded.test": "TokenFound"
   }
 }

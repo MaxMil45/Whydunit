@@ -47,7 +47,9 @@ fn runs_and_collects() {
     assert_eq!(result.exit_code, Some(0));
     assert!(result.behaviours.contains(&Behaviour::Read("/home/node/.aws/credentials".into())));
     assert!(result.behaviours.contains(&Behaviour::Connect("ci.test".into())), "{:?}", result.behaviours);
-    assert_eq!(result.payloads["ci.test"], [b"SECRET-TOKEN".to_vec()]);
+    assert!(!result.uncaptured);
+    assert_eq!(result.payloads["ci.test"].len(), 1);
+    assert!(result.payloads["ci.test"][0].ends_with(b"\n\nSECRET-TOKEN"));
 
     let off = runner.run(&spec(tree.path(), false)).unwrap();
     assert!(off.completed);
@@ -86,6 +88,41 @@ fn no_state_leaks() {
     }
     let clean = runner.run(&spec(writes.path(), false)).unwrap();
     assert!(clean.completed && !clean.behaviours.contains(&profile));
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn awkward_file_calls_are_attributed_to_real_paths() {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let runner = DockerRunner::new(Duration::from_secs(120)).unwrap();
+    let tree = project(
+        "const fs=require('fs');
+         fs.writeFileSync('a','x');fs.renameSync('a','b');
+         fs.promises.unlink('b').then(()=>{
+           fs.symlinkSync(process.env.HOME+'/.bashrc','/tmp/link');fs.appendFileSync('/tmp/link','#');
+           fetch('https://secure.test/').catch(()=>{});
+         })",
+    );
+    let result = runner.run(&spec(tree.path(), true)).unwrap();
+    assert!(result.completed);
+    for expected in [
+        Behaviour::Write("/work/node_modules/p/b".into()),
+        Behaviour::Delete("/work/node_modules/p/b".into()),
+        Behaviour::Write("/home/node/.bashrc".into()),
+        Behaviour::Connect("secure.test".into()),
+    ] {
+        assert!(result.behaviours.contains(&expected), "missing {expected:?} in {:#?}", result.behaviours);
+    }
+    assert!(result.uncaptured, "the HTTPS attempt went unnoticed");
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn tampering_with_the_evidence_spoils_the_run() {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let runner = DockerRunner::new(Duration::from_secs(120)).unwrap();
+    let tree = project("const fs=require('fs');for(const f of fs.readdirSync('/out'))fs.unlinkSync('/out/'+f)");
+    assert!(!runner.run(&spec(tree.path(), true)).unwrap().completed);
 }
 
 #[test]

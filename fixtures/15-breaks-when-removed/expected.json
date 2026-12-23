@@ -1,0 +1,13 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "breaks.test"
+      },
+      "causes": []
+    }
+  ],
+  "influence": {
+    "breaks.test": "NotObserved"
+  }
+}

@@ -8,30 +8,20 @@ fs.cpSync('/input/tree', '/work', { recursive: true });
 fs.mkdirSync('/home/node/.aws', { recursive: true });
 fs.writeFileSync('/home/node/.aws/credentials', config.token);
 
-const disabled = new Set(config.disabled_packages);
-function stripScripts(modules) {
-  if (!fs.existsSync(modules)) return;
-  for (const entry of fs.readdirSync(modules, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const directory = path.join(modules, entry.name);
-    if (entry.name.startsWith('@')) {
-      stripScripts(directory);
-      continue;
-    }
-    const manifest = path.join(directory, 'package.json');
-    if (fs.existsSync(manifest)) {
-      const contents = JSON.parse(fs.readFileSync(manifest, 'utf8'));
-      if (disabled.has(contents.name)) {
-        delete contents.scripts;
-        fs.writeFileSync(manifest, JSON.stringify(contents));
-      }
-    }
-    stripScripts(path.join(directory, 'node_modules'));
-  }
+// Packages are identified by where they are installed, because names can lie.
+for (const location of config.disabled_packages) {
+  const manifest = path.join('/work/node_modules', location, 'package.json');
+  const contents = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+  delete contents.scripts;
+  fs.writeFileSync(manifest, JSON.stringify(contents));
 }
-stripScripts('/work/node_modules');
 
-const syscalls = 'open,openat,creat,unlink,unlinkat,rename,renameat,renameat2,execve,connect';
+const syscalls = [
+  'open,openat,openat2,creat,truncate,link,linkat,symlink,symlinkat',
+  'unlink,unlinkat,rename,renameat,renameat2',
+  'chdir,fchdir,clone,clone3,fork,vfork,execve',
+  'connect,sendto,sendmsg,sendmmsg',
+].join(',');
 const result = spawnSync(
   'strace',
   ['-ff', '-y', '-s', '4096', '-e', `trace=${syscalls}`, '-o', '/out/trace', 'npm', 'rebuild'],

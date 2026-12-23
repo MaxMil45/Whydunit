@@ -2,26 +2,62 @@
 
 use crate::model::Behaviour;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
 };
 
-/// Lines that are not a recognised, complete system call are skipped.
-pub fn parse_trace(text: &str) -> BTreeSet<Behaviour> {
-    let mut found = BTreeSet::new();
-    for line in text.lines() {
-        if let Some(call) = Call::parse(line) {
-            // A call whose arguments have an unexpected shape adds nothing.
-            let _ = call.behaviours(&mut found);
+/// Ports the fake internet records. Port 0 is only used to look up routes.
+const RECORDED_PORTS: [u16; 3] = [0, 53, 80];
+
+#[derive(Debug, Default)]
+pub struct Trace {
+    pub behaviours: BTreeSet<Behaviour>,
+    /// Something was sent to a local port that the fake internet does not record.
+    pub uncaptured: bool,
+    /// A process was started but its trace is missing.
+    pub missing: bool,
+}
+
+/// Reads one trace per process. `start` is the folder the first process began in.
+pub fn parse_traces(files: &BTreeMap<u32, String>, start: &str) -> Trace {
+    let children: BTreeSet<u32> = files.values().flat_map(|text| text.lines()).filter_map(started_process).collect();
+    let mut trace = Trace { missing: children.iter().any(|pid| !files.contains_key(pid)), ..Default::default() };
+
+    let first = files.keys().find(|pid| !children.contains(pid));
+    let mut waiting: Vec<(u32, Option<String>)> = first.map(|pid| (*pid, Some(start.to_owned()))).into_iter().collect();
+    let mut done = BTreeSet::new();
+    let mut unlinked = files.keys();
+    loop {
+        // Processes with no known parent are read last, with an unknown folder.
+        let Some((pid, folder)) = waiting.pop().or_else(|| unlinked.next().map(|pid| (*pid, None))) else {
+            return trace;
+        };
+        let Some(text) = files.get(&pid) else { continue };
+        if !done.insert(pid) {
+            continue;
+        }
+        let mut process = Process { folder, trace: &mut trace };
+        for line in text.lines() {
+            if let Some(call) = Call::parse(line) {
+                // A call whose arguments have an unexpected shape adds nothing.
+                let _ = process.record(&call);
+            }
+            if let Some(child) = started_process(line) {
+                waiting.push((child, process.folder.clone()));
+            }
         }
     }
-    found
+}
+
+fn started_process(line: &str) -> Option<u32> {
+    let call = Call::parse(line)?;
+    matches!(call.name, "clone" | "clone3" | "fork" | "vfork").then(|| call.result.parse().ok()).flatten()
 }
 
 struct Call<'a> {
     name: &'a str,
     args: Vec<&'a str>,
-    succeeded: bool,
+    result: &'a str,
 }
 
 impl<'a> Call<'a> {
@@ -31,58 +67,115 @@ impl<'a> Call<'a> {
             return None;
         }
         let (args, tail) = split_args(rest)?;
-        let result = tail.trim_start().strip_prefix('=')?.trim_start();
-        Some(Call { name, args, succeeded: result.starts_with(|c: char| c.is_ascii_digit()) })
+        Some(Call { name, args, result: tail.trim_start().strip_prefix('=')?.trim() })
     }
 
+    fn succeeded(&self) -> bool {
+        self.result.starts_with(|c: char| c.is_ascii_digit())
+    }
+
+    /// The real path that was opened, after following links.
+    fn opened_path(&self) -> Option<String> {
+        let (_, path) = self.result.split_once('<')?;
+        Some(unescape(&path[..path.rfind('>')?]))
+    }
+}
+
+struct Process<'a> {
+    folder: Option<String>,
+    trace: &'a mut Trace,
+}
+
+impl Process<'_> {
     /// Returns `None` when an argument does not have the expected shape.
-    fn behaviours(&self, found: &mut BTreeSet<Behaviour>) -> Option<()> {
-        let arg = |i: usize| self.args.get(i).copied();
-        if self.name == "connect" {
-            // A blocked attempt still shows intent, so failures count here.
-            let address = remote_address(arg(1)?)?;
-            found.insert(Behaviour::Connect(address.to_string()));
-            return Some(());
+    fn record(&mut self, call: &Call) -> Option<()> {
+        let arg = |i: usize| call.args.get(i).copied();
+        if let Some(folder) = call.args.iter().find_map(|a| a.strip_prefix("AT_FDCWD<")?.strip_suffix('>')) {
+            self.folder = Some(unescape(folder));
         }
-        if !self.succeeded {
+        // Blocked attempts to send still show intent, so failures count here.
+        match call.name {
+            "connect" => return self.contacted(arg(1)?),
+            "sendto" => return self.contacted(arg(4)?),
+            "sendmsg" | "sendmmsg" => {
+                for message in arg(1)?.split("msg_name=").skip(1) {
+                    let _ = self.contacted(message.split("msg_namelen=").next()?);
+                }
+                return Some(());
+            }
+            _ => {}
+        }
+        if !call.succeeded() {
             return None;
         }
-        match self.name {
-            "open" => opened(quoted(arg(0)?)?, arg(1)?, found),
-            "openat" => opened(path_at(arg(0)?, arg(1)?)?, arg(2)?, found),
-            "creat" => {
-                found.insert(Behaviour::Write(quoted(arg(0)?)?));
+        match call.name {
+            "chdir" => self.folder = Some(self.resolve(arg(0)?)?),
+            "fchdir" => self.folder = Some(folder_of(arg(0)?)?),
+            "open" => self.opened(call.opened_path().or_else(|| self.resolve(arg(0)?))?, arg(1)?),
+            "openat" => self.opened(call.opened_path().or_else(|| path_at(arg(0)?, arg(1)?))?, arg(2)?),
+            "openat2" => {
+                let flags = arg(2)?.split_once("flags=")?.1;
+                self.opened(call.opened_path().or_else(|| path_at(arg(0)?, arg(1)?))?, flags);
             }
-            "unlink" => {
-                found.insert(Behaviour::Delete(quoted(arg(0)?)?));
-            }
-            "unlinkat" => {
-                found.insert(Behaviour::Delete(path_at(arg(0)?, arg(1)?)?));
-            }
+            "creat" => self.wrote(call.opened_path().or_else(|| self.resolve(arg(0)?))?),
+            "truncate" => self.wrote(self.resolve(arg(0)?)?),
+            "link" | "symlink" => self.wrote(self.resolve(arg(1)?)?),
+            "linkat" => self.wrote(path_at(arg(2)?, arg(3)?)?),
+            "symlinkat" => self.wrote(path_at(arg(1)?, arg(2)?)?),
+            "unlink" => self.deleted(self.resolve(arg(0)?)?),
+            "unlinkat" => self.deleted(path_at(arg(0)?, arg(1)?)?),
             "rename" => {
-                found.insert(Behaviour::Delete(quoted(arg(0)?)?));
-                found.insert(Behaviour::Write(quoted(arg(1)?)?));
+                self.deleted(self.resolve(arg(0)?)?);
+                self.wrote(self.resolve(arg(1)?)?);
             }
             "renameat" | "renameat2" => {
-                found.insert(Behaviour::Delete(path_at(arg(0)?, arg(1)?)?));
-                found.insert(Behaviour::Write(path_at(arg(2)?, arg(3)?)?));
+                self.deleted(path_at(arg(0)?, arg(1)?)?);
+                self.wrote(path_at(arg(2)?, arg(3)?)?);
             }
             "execve" => {
-                found.insert(Behaviour::Exec(quoted(arg(0)?)?));
+                self.trace.behaviours.insert(Behaviour::Exec(self.resolve(arg(0)?)?));
             }
             _ => {}
         }
         Some(())
     }
-}
 
-fn opened(path: String, flags: &str, found: &mut BTreeSet<Behaviour>) {
-    let mode = flags.split('|').next().unwrap_or_default();
-    if matches!(mode, "O_RDONLY" | "O_RDWR") {
-        found.insert(Behaviour::Read(path.clone()));
+    /// Makes a path absolute, or marks it with `?` if the folder is unknown.
+    fn resolve(&self, path: &str) -> Option<String> {
+        let path = quoted(path)?;
+        if path.starts_with('/') {
+            return Some(path);
+        }
+        Some(format!("{}/{path}", self.folder.as_deref().unwrap_or("?").trim_end_matches('/')))
     }
-    if matches!(mode, "O_WRONLY" | "O_RDWR") {
-        found.insert(Behaviour::Write(path));
+
+    fn opened(&mut self, path: String, flags: &str) {
+        let mode = flags.split(['|', ',']).next().unwrap_or_default();
+        if matches!(mode, "O_RDONLY" | "O_RDWR") {
+            self.trace.behaviours.insert(Behaviour::Read(path.clone()));
+        }
+        if matches!(mode, "O_WRONLY" | "O_RDWR") {
+            self.wrote(path);
+        }
+    }
+
+    fn wrote(&mut self, path: String) {
+        self.trace.behaviours.insert(Behaviour::Write(path));
+    }
+
+    fn deleted(&mut self, path: String) {
+        self.trace.behaviours.insert(Behaviour::Delete(path));
+    }
+
+    fn contacted(&mut self, address: &str) -> Option<()> {
+        let address = socket_address(address)?;
+        if !address.ip().is_loopback() && !address.ip().is_unspecified() {
+            self.trace.behaviours.insert(Behaviour::Connect(address.to_string()));
+        } else if !RECORDED_PORTS.contains(&address.port()) {
+            // Loopback is the fake internet, which records real host names itself.
+            self.trace.uncaptured = true;
+        }
+        Some(())
     }
 }
 
@@ -123,8 +216,12 @@ fn path_at(directory: &str, path: &str) -> Option<String> {
     if path.starts_with('/') {
         return Some(path);
     }
-    let base = directory.split_once('<')?.1.strip_suffix('>')?;
-    Some(format!("{}/{path}", unescape(base).trim_end_matches('/')))
+    Some(format!("{}/{path}", folder_of(directory)?.trim_end_matches('/')))
+}
+
+/// Reads the folder from a descriptor such as `3</tmp>`.
+fn folder_of(descriptor: &str) -> Option<String> {
+    Some(unescape(descriptor.split_once('<')?.1.strip_suffix('>')?))
 }
 
 fn quoted(arg: &str) -> Option<String> {
@@ -163,13 +260,12 @@ fn unescape(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn remote_address(arg: &str) -> Option<SocketAddr> {
+fn socket_address(arg: &str) -> Option<SocketAddr> {
     let between = |open: &str, close: &str| arg.split_once(open)?.1.split_once(close).map(|p| p.0);
     let port = between("port=htons(", ")")?.parse().ok()?;
     let ip = between("inet_addr(\"", "\"").or_else(|| between("inet_pton(AF_INET6, \"", "\""))?;
     let ip = ip.parse::<IpAddr>().ok()?.to_canonical();
-    // Loopback is the fake internet, which records the real host name itself.
-    (!ip.is_loopback() && !ip.is_unspecified()).then_some(SocketAddr::new(ip, port))
+    Some(SocketAddr::new(ip, port))
 }
 
 #[cfg(test)]
@@ -178,7 +274,7 @@ mod tests {
     use Behaviour::*;
 
     fn check(line: &str, expected: &[Behaviour]) {
-        assert_eq!(parse_trace(line), expected.iter().cloned().collect(), "{line}");
+        assert_eq!(trace(&[(1, line)]).behaviours, expected.iter().cloned().collect(), "{line}");
     }
 
     #[test]
@@ -275,6 +371,80 @@ mod tests {
             r#"connect(18<socket:[1]>, {sa_family=AF_UNSPEC, sa_data="\0\0"}, 16) = 0"#,
         ] {
             check(line, &[]);
+        }
+    }
+
+    fn trace(files: &[(u32, &str)]) -> Trace {
+        parse_traces(&files.iter().map(|(pid, text)| (*pid, (*text).to_owned())).collect(), "/work")
+    }
+
+    #[test]
+    fn relative_single_path_calls_use_the_working_folder() {
+        let text = "rename(\"a.o\", \"lib.o\") = 0\nchdir(\"sub\") = 0\nunlink(\"b.o\") = 0\nfchdir(3</tmp>) = 0\nunlink(\"c\") = 0";
+        let expected = [
+            Delete("/work/a.o".into()),
+            Write("/work/lib.o".into()),
+            Delete("/work/sub/b.o".into()),
+            Delete("/tmp/c".into()),
+        ];
+        assert_eq!(trace(&[(7, text)]).behaviours, BTreeSet::from(expected));
+    }
+
+    #[test]
+    fn children_inherit_the_working_folder() {
+        let parent = "chdir(\"/home/node\") = 0\nclone3({flags=CLONE_VM|CLONE_FS, exit_signal=0} => {parent_tid=[9]}, 88) = 9\nvfork() = 8\nchdir(\"/tmp\") = 0";
+        let found = trace(&[(20, parent), (8, "unlink(\"x\") = 0"), (9, "unlink(\"y\") = 0")]);
+        assert_eq!(found.behaviours, BTreeSet::from([Delete("/home/node/x".into()), Delete("/home/node/y".into())]));
+        assert!(!found.missing);
+    }
+
+    #[test]
+    fn a_child_without_a_trace_is_noticed() {
+        assert!(trace(&[(7, "vfork() = 8")]).missing);
+    }
+
+    #[test]
+    fn an_unknown_folder_is_never_guessed() {
+        // Nothing links process 9 to a parent, so its folder is unknown.
+        let found = trace(&[(7, ""), (9, "unlink(\"b.o\") = 0")]);
+        assert_eq!(found.behaviours, BTreeSet::from([Delete("?/b.o".into())]));
+    }
+
+    #[test]
+    fn links_are_followed_to_the_real_file() {
+        check(
+            r#"openat(AT_FDCWD</work>, "/tmp/c", O_RDONLY) = 17</home/node/.aws/credentials>"#,
+            &[Read("/home/node/.aws/credentials".into())],
+        );
+        check(r#"open("c", O_WRONLY) = 17</home/node/.bashrc>"#, &[Write("/home/node/.bashrc".into())]);
+    }
+
+    #[test]
+    fn less_common_writes_are_seen() {
+        check(r#"openat2(AT_FDCWD</work>, "x", {flags=O_WRONLY|O_CREAT, mode=0666, resolve=0}, 24) = 3</work/x>"#, &[Write("/work/x".into())]);
+        check(r#"truncate("/etc/x", 0) = 0"#, &[Write("/etc/x".into())]);
+        check(r#"symlink("/etc/hosts", "/tmp/l") = 0"#, &[Write("/tmp/l".into())]);
+        check(r#"symlinkat("/etc/hosts", AT_FDCWD</tmp>, "l") = 0"#, &[Write("/tmp/l".into())]);
+        check(r#"link("/etc/a", "/etc/b") = 0"#, &[Write("/etc/b".into())]);
+        check(r#"linkat(AT_FDCWD</etc>, "a", AT_FDCWD</etc>, "b", 0) = 0"#, &[Write("/etc/b".into())]);
+    }
+
+    #[test]
+    fn datagrams_without_connect_are_seen() {
+        let address = r#"{sa_family=AF_INET, sin_port=htons(99), sin_addr=inet_addr("8.8.8.8")}"#;
+        let expected = [Connect("8.8.8.8:99".into())];
+        check(&format!(r#"sendto(3<socket:[1]>, "inet_addr(\"1.1.1.1\")", 9, 0, {address}, 16) = -1 ENETUNREACH (Network is unreachable)"#), &expected);
+        check(&format!("sendmsg(3<socket:[1]>, {{msg_name={address}, msg_namelen=16, msg_iov=[{{iov_base=\"hi\", iov_len=2}}], msg_iovlen=1}}, 0) = 2"), &expected);
+        check(&format!("sendmmsg(3<socket:[1]>, [{{msg_hdr={{msg_name=NULL, msg_namelen=0}}}}, {{msg_hdr={{msg_name={address}, msg_namelen=16}}}}], 2, 0) = 2"), &expected);
+        check(r#"sendto(3<socket:[1]>, "hi", 2, 0, NULL, 0) = 2"#, &[]);
+    }
+
+    #[test]
+    fn local_ports_the_fake_internet_does_not_record_are_noticed() {
+        let to = |port| format!(r#"connect(18<socket:[1]>, {{sa_family=AF_INET, sin_port=htons({port}), sin_addr=inet_addr("127.0.0.1")}}, 16) = -1 ECONNREFUSED (Connection refused)"#);
+        assert!(trace(&[(7, &to(443))]).uncaptured);
+        for port in [0, 53, 80] {
+            assert!(!trace(&[(7, &to(port))]).uncaptured, "{port}");
         }
     }
 

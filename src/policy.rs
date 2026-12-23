@@ -31,7 +31,11 @@ pub fn is_reportable(behaviour: &Behaviour) -> bool {
     }
 }
 
+/// A leading `?` marks a path whose folder is unknown, and is kept.
 fn clean(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("?/") {
+        return format!("?{}", clean(rest));
+    }
     let mut parts = Vec::new();
     for part in path.split('/') {
         match part {
@@ -55,6 +59,13 @@ mod tests {
         assert_eq!(normalise(Write("/work/./a/../b".into())), Write("/work/b".into()));
         assert_eq!(normalise(Delete("/../x".into())), Delete("/x".into()));
         assert_eq!(normalise(Connect("Stats.TEST".into())), Connect("stats.test".into()));
+    }
+
+    #[test]
+    fn unknown_folders_stay_unknown_and_are_reported() {
+        let unknown = normalise(Delete("?/a/../b.o".into()));
+        assert_eq!(unknown, Delete("?/b.o".into()));
+        assert!(is_reportable(&unknown));
     }
 
     #[test]

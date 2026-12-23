@@ -60,7 +60,9 @@ fn gate(only: Option<&str>) -> anyhow::Result<bool> {
     let passed = if only.is_some() { outcomes[0].score.correct } else { passes(&outcomes) };
     let report = serde_json::to_vec_pretty(&serde_json::json!({ "passed": passed, "scenarios": outcomes }))?;
     fs::write(logs.join("gate-report.json"), &report)?;
-    fs::write("gate-report.json", report)?;
+    if only.is_none() {
+        fs::write("gate-report.json", report)?;
+    }
     println!("\n{}", summary(&outcomes, passed));
     Ok(passed)
 }

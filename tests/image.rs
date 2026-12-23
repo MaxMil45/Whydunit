@@ -68,12 +68,14 @@ fn node(sink: &Sink, script: &str) -> String {
 #[ignore = "needs docker"]
 fn sink_records_body() {
     let sink = Sink::start("body");
-    let out = node(&sink, "fetch('http://a.test/',{method:'POST',body:'TOK'}).then(r=>r.text()).then(console.log)");
+    let out = node(&sink, "fetch('http://a.test/?q=1',{method:'POST',body:'TOK',headers:{'X-Key':'k'}}).then(r=>r.text()).then(console.log)");
     assert_eq!(out.trim(), "ok");
     let http: Vec<_> = sink.events().into_iter().filter(|e| e["kind"] == "http").collect();
     assert_eq!(http.len(), 1);
     assert_eq!(http[0]["host"], "a.test");
-    assert_eq!(STANDARD.decode(http[0]["body_b64"].as_str().unwrap()).unwrap(), b"TOK");
+    let request = String::from_utf8(STANDARD.decode(http[0]["request_b64"].as_str().unwrap()).unwrap()).unwrap();
+    assert!(request.starts_with("POST /?q=1\n") && request.ends_with("\n\nTOK"), "{request}");
+    assert!(request.to_lowercase().contains("\nx-key: k\n"), "{request}");
     assert!(sink.events().iter().any(|e| e["kind"] == "dns" && e["host"] == "a.test"));
 }
 

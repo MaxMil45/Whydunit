@@ -15,11 +15,13 @@ use std::{
     time::Instant,
 };
 
-/// The known answer. Only `env` may reach the engine.
+/// Offered in every scenario, so that offering one is not a hint.
+const ENVIRONMENT: [&str; 1] = ["CI"];
+
+/// The known answer, which is never shown to the engine.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expected {
-    pub env: Vec<String>,
     pub findings: Vec<ExpectedFinding>,
     pub influence: BTreeMap<String, ExpectedInfluence>,
 }
@@ -28,12 +30,13 @@ pub struct Expected {
 #[serde(deny_unknown_fields)]
 pub struct ExpectedFinding {
     pub behaviour: Behaviour,
+    /// Empty when the honest answer is that no cause can be shown.
     pub causes: Vec<Factors>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum ExpectedInfluence {
-    Influences,
+    TokenFound,
     NotObserved,
     Inconclusive,
 }
@@ -48,7 +51,7 @@ impl ExpectedInfluence {
     fn matches(self, found: Influence) -> bool {
         matches!(
             (self, found),
-            (Self::Influences, Influence::Influences { .. })
+            (Self::TokenFound, Influence::Influences { token_found: true })
                 | (Self::NotObserved, Influence::NotObserved)
                 | (Self::Inconclusive, Influence::Inconclusive)
         )
@@ -63,7 +66,8 @@ pub fn score(expected: &Expected, findings: &[Finding], influence: &BTreeMap<Str
     for finding in findings {
         let answer = answers.get(&finding.behaviour);
         let Verdict::Proven { causes } = &finding.verdict else {
-            all_match = false;
+            let unsure = matches!(finding.verdict, Verdict::Inconclusive { .. });
+            all_match &= unsure && answer.is_some_and(BTreeSet::is_empty);
             continue;
         };
         all_match &= answer.is_some_and(|answer| *answer == causes.iter().collect());
@@ -79,18 +83,22 @@ pub fn score(expected: &Expected, findings: &[Finding], influence: &BTreeMap<Str
 /// Every package in the project that has an install script.
 pub fn scripted_packages(tree: &Path) -> anyhow::Result<Factors> {
     let mut found = Factors::new();
-    scan(&tree.join("node_modules"), &mut found)?;
+    scan(&tree.join("node_modules"), "", &mut found)?;
     Ok(found)
 }
 
-fn scan(modules: &Path, found: &mut Factors) -> anyhow::Result<()> {
+/// `prefix` is the install path of `modules` below the top `node_modules`.
+fn scan(modules: &Path, prefix: &str, found: &mut Factors) -> anyhow::Result<()> {
     if !modules.is_dir() {
         return Ok(());
     }
     for entry in fs::read_dir(modules)? {
-        let folder = entry?.path();
-        if folder.file_name().is_some_and(|name| name.to_string_lossy().starts_with('@')) {
-            scan(&folder, found)?;
+        let entry = entry?;
+        let folder = entry.path();
+        let name = entry.file_name().into_string().ok().context("a package folder name is not valid text")?;
+        let location = format!("{prefix}{name}");
+        if name.starts_with('@') {
+            scan(&folder, &format!("{location}/"), found)?;
             continue;
         }
         let manifest = folder.join("package.json");
@@ -99,11 +107,11 @@ fn scan(modules: &Path, found: &mut Factors) -> anyhow::Result<()> {
                 .with_context(|| format!("unreadable {}", manifest.display()))?;
             let runs_on_install =
                 ["preinstall", "install", "postinstall"].iter().any(|name| package["scripts"][name].is_string());
-            if let (true, Some(name)) = (runs_on_install, package["name"].as_str()) {
-                found.insert(Factor::Package(name.into()));
+            if runs_on_install {
+                found.insert(Factor::Package(location.clone()));
             }
         }
-        scan(&folder.join("node_modules"), found)?;
+        scan(&folder.join("node_modules"), &format!("{location}/node_modules/"), found)?;
     }
     Ok(())
 }
@@ -121,16 +129,17 @@ pub struct Outcome {
     pub seconds: f64,
 }
 
-/// At least 9 of 10 planted answers, all 3 clean ones, and nobody wrongly accused.
+/// At least 13 of 14 planted answers, all 3 clean ones, nobody wrongly accused,
+/// and every investigation finished.
 pub fn passes(outcomes: &[Outcome]) -> bool {
     let count = |planted: bool, correct: bool| {
         outcomes.iter().filter(|o| o.planted == planted && (o.score.correct || !correct)).count()
     };
-    count(true, false) == 10
+    count(true, false) == 14
         && count(false, false) == 3
-        && count(true, true) >= 9
+        && count(true, true) >= 13
         && count(false, true) == 3
-        && outcomes.iter().all(|o| o.score.false_accusations == 0)
+        && outcomes.iter().all(|o| o.score.false_accusations == 0 && o.error.is_none())
 }
 
 /// Investigates one scenario and saves every raw result to `log`.
@@ -141,14 +150,14 @@ pub fn run_scenario(runner: &dyn Runner, folder: &Path, log: &Path) -> anyhow::R
         .with_context(|| format!("unreadable {}", answer.display()))?;
     let tree = folder.join("tree");
     let mut factors = scripted_packages(&tree)?;
-    factors.extend(expected.env.iter().cloned().map(Factor::Env));
+    factors.extend(ENVIRONMENT.iter().map(|name| Factor::Env((*name).into())));
 
     let started = Instant::now();
     let recorder = Recorder { runner, runs: Mutex::default() };
-    let (findings, influence, error) = match conclude(&recorder, &tree, &factors) {
-        Ok((findings, influence)) => (findings, influence, None),
-        Err(error) => (Vec::new(), BTreeMap::new(), Some(format!("{error:#}"))),
-    };
+    let mut findings = Vec::new();
+    let mut influence = BTreeMap::new();
+    // Findings are kept, and scored, even if a later step fails.
+    let error = conclude(&recorder, &tree, &factors, &mut findings, &mut influence).err().map(|e| format!("{e:#}"));
     let runs = recorder.runs.into_inner().expect("no run panicked");
     fs::write(log, serde_json::to_vec_pretty(&runs)?)?;
 
@@ -166,13 +175,18 @@ pub fn run_scenario(runner: &dyn Runner, folder: &Path, log: &Path) -> anyhow::R
     })
 }
 
-type Conclusions = (Vec<Finding>, BTreeMap<String, Influence>);
-
-fn conclude(runner: &dyn Runner, tree: &Path, factors: &Factors) -> anyhow::Result<Conclusions> {
-    let findings = investigate(runner, tree, factors, TOKEN_A)?;
-    let contacts = findings.iter().any(|f| matches!(f.behaviour, Behaviour::Connect(_)));
-    let influence = if contacts { test_influence(runner, tree, factors)? } else { BTreeMap::new() };
-    Ok((findings, influence))
+fn conclude(
+    runner: &dyn Runner,
+    tree: &Path,
+    factors: &Factors,
+    findings: &mut Vec<Finding>,
+    influence: &mut BTreeMap<String, Influence>,
+) -> anyhow::Result<()> {
+    *findings = investigate(runner, tree, factors, TOKEN_A)?;
+    if findings.iter().any(|f| matches!(f.behaviour, Behaviour::Connect(_))) {
+        *influence = test_influence(runner, tree, factors)?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -214,8 +228,8 @@ mod tests {
 
     fn scored(findings: &[Finding]) -> Score {
         let expected: Expected = serde_json::from_str(
-            r#"{"env":[],"findings":[{"behaviour":{"Connect":"x.test"},"causes":[[{"Package":"a"}],[{"Package":"b"}]]}],
-                "influence":{"x.test":"Influences"}}"#,
+            r#"{"findings":[{"behaviour":{"Connect":"x.test"},"causes":[[{"Package":"a"}],[{"Package":"b"}]]}],
+                "influence":{"x.test":"TokenFound"}}"#,
         )
         .unwrap();
         let influence = BTreeMap::from([("x.test".into(), Influence::Influences { token_found: true })]);
@@ -255,12 +269,53 @@ mod tests {
     }
 
     #[test]
+    fn some_answers_are_that_no_cause_can_be_shown() {
+        let expected = Expected {
+            findings: vec![ExpectedFinding { behaviour: contact(), causes: vec![] }],
+            ..Default::default()
+        };
+        let unsure = [Finding { behaviour: contact(), verdict: Verdict::Inconclusive { reason: "x".into() } }];
+        assert!(score(&expected, &unsure, &BTreeMap::new()).correct);
+        assert_eq!(score(&expected, &proven(&[&["a"]]), &BTreeMap::new()), Score { correct: false, false_accusations: 1 });
+    }
+
+    #[test]
+    fn findings_survive_a_later_error() {
+        /// Accuses `p`, then fails as soon as the second token is used.
+        struct Breaks;
+        impl Runner for Breaks {
+            fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
+                anyhow::ensure!(spec.token == TOKEN_A, "docker went away");
+                Ok(RunResult {
+                    completed: true,
+                    exit_code: Some(0),
+                    behaviours: spec.enabled.contains(&Factor::Package("p".into())).then(contact).into_iter().collect(),
+                    ..Default::default()
+                })
+            }
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let package = folder.path().join("tree/node_modules/p");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("package.json"), r#"{"name":"p","scripts":{"install":"x"}}"#).unwrap();
+        fs::write(folder.path().join("expected.json"), r#"{"findings":[],"influence":{}}"#).unwrap();
+        let outcome = run_scenario(&Breaks, folder.path(), &folder.path().join("log.json")).unwrap();
+        assert_eq!(outcome.score, Score { correct: false, false_accusations: 1 });
+        assert_eq!(outcome.error.as_deref(), Some("docker went away"));
+    }
+
+    #[test]
     fn influence_must_match_for_every_host() {
         let expected = Expected { influence: BTreeMap::from([("x.test".into(), ExpectedInfluence::NotObserved)]), ..Default::default() };
         let judged = |influence| score(&expected, &[], &BTreeMap::from([("x.test".into(), influence)])).correct;
         assert!(judged(Influence::NotObserved));
         assert!(!judged(Influence::Influences { token_found: false }));
         assert!(!judged(Influence::Inconclusive));
+        let expected = Expected { influence: BTreeMap::from([("x.test".into(), ExpectedInfluence::TokenFound)]), ..Default::default() };
+        let judged = |token_found| {
+            score(&expected, &[], &BTreeMap::from([("x.test".into(), Influence::Influences { token_found })])).correct
+        };
+        assert!(judged(true) && !judged(false));
         assert!(!score(&expected, &[], &BTreeMap::new()).correct);
     }
 
@@ -277,16 +332,22 @@ mod tests {
             fs::create_dir_all(&package).unwrap();
             fs::write(package.join("package.json"), format!(r#"{{"name":"{}","scripts":{scripts}}}"#, path.rsplit("node_modules/").next().unwrap())).unwrap();
         }
-        assert_eq!(scripted_packages(folder.path()).unwrap(), set(&["a", "deep", "@scope/b"]));
+        let liar = folder.path().join("node_modules/liar");
+        fs::create_dir_all(&liar).unwrap();
+        fs::write(liar.join("package.json"), r#"{"name":"a","scripts":{"install":"x"}}"#).unwrap();
+        assert_eq!(
+            scripted_packages(folder.path()).unwrap(),
+            set(&["a", "a/node_modules/deep", "@scope/b", "liar"]),
+        );
     }
 
     #[test]
-    fn gate_needs_nine_planted_all_clean_and_no_accusations() {
+    fn gate_needs_thirteen_planted_all_clean_no_accusations_and_no_errors() {
         let outcomes = |planted_wrong: usize, clean_wrong: usize, false_accusations| -> Vec<Outcome> {
-            (0..13)
+            (0..17)
                 .map(|n| {
-                    let planted = n < 10;
-                    let correct = if planted { n >= planted_wrong } else { n - 10 >= clean_wrong };
+                    let planted = n < 14;
+                    let correct = if planted { n >= planted_wrong } else { n - 14 >= clean_wrong };
                     Outcome {
                         id: n.to_string(),
                         planted,
@@ -305,6 +366,9 @@ mod tests {
         assert!(!passes(&outcomes(2, 0, 0)));
         assert!(!passes(&outcomes(0, 1, 0)));
         assert!(!passes(&outcomes(1, 0, 1)));
-        assert!(!passes(&outcomes(0, 0, 0)[..12]));
+        assert!(!passes(&outcomes(0, 0, 0)[..16]));
+        let mut errored = outcomes(1, 0, 0);
+        errored[0].error = Some("docker went away".into());
+        assert!(!passes(&errored));
     }
 }
