@@ -15,7 +15,8 @@ RUN mkdir -p /opt/whydunit/ca/private && cd /opt/whydunit/ca \
     && cp ca.pem /usr/local/share/ca-certificates/whydunit.crt && update-ca-certificates >/dev/null
 ENV npm_config_update_notifier=false npm_config_audit=false npm_config_fund=false \
     NODE_EXTRA_CA_CERTS=/opt/whydunit/ca/ca.pem npm_config_nodedir=/usr/local
-COPY sink.js entry.js switch.js fetch.js download.js /opt/whydunit/
+COPY sink.js entry.js switch.js fetch.js download.js clock.c /opt/whydunit/
+RUN cd /opt/whydunit && gcc -shared -fPIC -O2 -Wall -Werror -o clock.so clock.c
 # The evidence in /out belongs to root, so the code under test cannot read or change it.
 RUN mkdir -p /input /work /files /out && chown node:node /work /files && chmod 700 /out
 WORKDIR /work

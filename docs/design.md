@@ -49,7 +49,7 @@ Three features make this different from a trace viewer:
 6. **Confirm** using fresh runs that were not used in the search.
 7. **Report**, with every claim linked to its runs.
 
-A *factor* is anything we can switch: a package's scripts, an environment variable, or later a module, date or username.
+A *factor* is anything we can switch: a package's scripts, an environment variable, the date, the username, or later a module.
 
 ### Checked with a prototype (2026-12-23)
 
@@ -68,7 +68,7 @@ HTTPS interception now works. Tracing is slow on very large installs; see the ph
 
 | Verdict | Requirement |
 |---|---|
-| `PROVEN` | With `CI` set and unset, separately: cause set alone: present 5/5. Each member removed from it: absent 5/5. All found causes removed from the full project: absent 5/5. Every absent run completed normally. |
+| `PROVEN` | With `CI` set, with nothing changed, and with the date and username changed, separately: cause set alone: present 5/5. Each member removed from it: absent 5/5. All found causes removed from the full project: absent 5/5. Every absent run completed normally. |
 | `INTERMITTENT` | Seen in some but not all of 5 baseline runs. No cause is named. |
 | `INCONCLUSIVE` | Anything else, including when removing a package breaks the run. |
 
@@ -76,6 +76,7 @@ HTTPS interception now works. Tracing is slow on very large installs; see the ph
 - "PROVEN" means proven *under the tested conditions*. The report states those conditions.
 - Whydunit never says "malicious" or "safe". It reports behaviour and cause.
 - Secret influence is `INFLUENCES`, `NOT OBSERVED` or `INCONCLUSIVE`. Random payloads are inconclusive unless a fake secret itself is found, once being enough because the secrets are random. If several causes contact one host, each is tested on its own.
+- If the data changes but holds no recognisable secret, such as when it is hashed or cut short, each secret is swapped alone, 5 runs each beside 5 unchanged runs. The report names those that are enough by themselves. This is tried in the first surroundings and set of packages where a change was seen, so there may be others.
 
 ## 5. Known limits
 
@@ -87,6 +88,7 @@ HTTPS interception now works. Tracing is slow on very large installs; see the ph
 - npm itself reads `~/.npmrc`. That is left out, and only reads by an install script are reported.
 - A package can make another look like its partner by acting only when it sees the other's effects. The experiments cannot tell that from real cooperation, so the report says so.
 - Linux behaviour only. A package may act differently on Windows.
+- Only two dates and two usernames are tried. See [what is still missed](date-and-username.md#what-is-still-missed).
 
 ## 6. What is and isn't new
 

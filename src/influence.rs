@@ -49,6 +49,37 @@ pub fn swap(runner: &dyn Runner, project: &Project, all: &Factors, enabled: &Fac
     run_all(runner, &specs)
 }
 
+/// Finds which secrets change what is sent when swapped alone, the rest staying as they
+/// were. The unchanged set is run again by turns, so that drift is not taken for an effect.
+pub fn each_alone(
+    runner: &dyn Runner,
+    project: &Project,
+    all: &Factors,
+    enabled: &Factors,
+    pair: &[Secrets; 2],
+    host: &str,
+) -> anyhow::Result<BTreeSet<String>> {
+    let names: Vec<&'static str> = pair[0].names().collect();
+    let sets: Vec<Secrets> = std::iter::once(pair[0].clone()).chain(names.iter().map(|name| pair[0].with(name, &pair[1]))).collect();
+    let spec = |secrets: &Secrets| RunSpec {
+        stage: Stage::Secret,
+        project: project.clone(),
+        all: all.clone(),
+        enabled: enabled.clone(),
+        secrets: secrets.clone(),
+    };
+    let specs: Vec<_> = (0..REPEATS).flat_map(|_| sets.iter().map(spec)).collect();
+    let runs = run_all(runner, &specs)?;
+    let mut enough = BTreeSet::new();
+    for (n, name) in names.iter().enumerate() {
+        let turns: Vec<RunResult> = runs.chunks(sets.len()).flat_map(|turn| [turn[0].clone(), turn[n + 1].clone()]).collect();
+        if matches!(judge(host, &turns, &[sets[0].clone(), sets[n + 1].clone()]), Some(Influence::Influences { .. })) {
+            enough.insert((*name).to_owned());
+        }
+    }
+    Ok(enough)
+}
+
 /// Judges one host, or a shared name such as `*.evil.test`. Returns `None` if nothing
 /// went there. `runs` alternates between the two sets, starting with the first.
 pub fn judge(name: &str, runs: &[RunResult], pair: &[Secrets; 2]) -> Option<Influence> {

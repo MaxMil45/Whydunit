@@ -170,6 +170,48 @@ fn a_script_sees_an_ordinary_install() {
     assert!(seen["other"]["postinstall"].is_string() && !result.payloads.contains_key("q.test"), "{result:?}");
 }
 
+/// A small C program, compiled inside the container, that waits on the wall clock.
+const WAITER: &str = "#include <pthread.h>\\n#include <time.h>\\nint main(){pthread_mutex_t m=PTHREAD_MUTEX_INITIALIZER;pthread_cond_t c=PTHREAD_COND_INITIALIZER;struct timespec t;clock_gettime(CLOCK_REALTIME,&t);t.tv_sec++;pthread_mutex_lock(&m);return pthread_cond_timedwait(&c,&m,&t)!=110;}";
+
+#[test]
+#[ignore = "needs docker"]
+fn the_clock_and_the_user_can_be_changed() {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let runner = DockerRunner::new(Duration::from_secs(120)).unwrap();
+    let tree = project(&format!(
+        "const {{execFileSync:x}}=require('child_process'),fs=require('fs'),os=require('os');
+         const clean=(...a)=>x('env',['-i','/usr/bin/env',...a],{{encoding:'utf8'}}).trim();
+         fs.writeFileSync('w.c','{WAITER}');x('gcc',['w.c','-o','w']);
+         const began=process.hrtime.bigint();x('./w');const waited=Number(process.hrtime.bigint()-began)/1e9;
+         fs.appendFileSync(os.homedir()+'/.profile','#');
+         fetch('https://seen.test/',{{method:'POST'}}).then(r=>fetch('http://seen.test/',{{method:'POST',body:JSON.stringify({{
+           years:[Date.now(),clean('date','+%s')*1000,clean('python3','-c','import time;print(int(time.time()))')*1000,clean('perl','-e','print time')*1000,
+             Date.parse(r.headers.get('date'))].map(t=>Math.round((t-STARTED)/31536e6)),
+           names:[os.userInfo().username,process.env.USER,process.env.LOGNAME,clean('whoami'),clean('id','-gn')],
+           homes:[os.homedir(),process.env.HOME,os.userInfo().homedir],there:fs.readdirSync('/home'),waited}})}}))"
+    ).replace("STARTED", &std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis().to_string()));
+    let seen = |extra: &[Factor]| {
+        let mut spec = spec(tree.path(), true);
+        spec.enabled.extend(extra.iter().cloned());
+        let result = runner.run(&spec).unwrap();
+        assert!(result.completed && result.exit_code == Some(0), "{result:?}");
+        // The same file has one name, whoever the user is.
+        assert!(result.behaviours.contains(&Behaviour::Write("/home/node/.profile".into())), "{result:?}");
+        let body = result.payloads["seen.test"].iter().map(|sent| String::from_utf8_lossy(sent)).find(|sent| sent.contains("years")).unwrap();
+        serde_json::from_str::<serde_json::Value>(body.split_once("\n\n").unwrap().1).unwrap()
+    };
+    for (extra, years, user) in [(vec![], 0, "node"), (vec![Factor::Later], 5, "node"), (vec![Factor::User("alex".into())], 0, "alex")] {
+        let seen = seen(&extra);
+        let home = format!("/home/{user}");
+        assert_eq!(seen["years"], serde_json::json!(vec![years; 5]), "{seen}");
+        assert_eq!(seen["names"], serde_json::json!(vec![user; 5]), "{seen}");
+        assert_eq!(seen["homes"], serde_json::json!([home, home, home]), "{seen}");
+        assert_eq!(seen["there"], serde_json::json!([user]), "{seen}");
+        // Waiting for a moment one second away takes a second, not five years.
+        assert!((0.9..20.0).contains(&seen["waited"].as_f64().unwrap()), "{seen}");
+    }
+}
+
 #[test]
 #[ignore = "needs docker"]
 fn hidden_changes_are_found_on_disk() {

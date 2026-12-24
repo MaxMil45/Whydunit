@@ -13,6 +13,7 @@ use anyhow::{Context, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
@@ -212,6 +213,9 @@ impl DockerRunner {
             // The downloads may belong to another user on the computer they came from.
             "--cap-add", "DAC_OVERRIDE",
         ];
+        // Servers must agree with the moved clock, or their certificates would look too old.
+        let clock = ["-e", "LD_PRELOAD=/opt/whydunit/clock.so"];
+        let options = [&options[..], if spec.enabled.contains(&Factor::Later) { &clock } else { &[] }].concat();
         let sink = self.create(image::tag(), "sink", &options, "/opt/whydunit/sink.js", self.timeout)?;
         sink.start()?;
         let deadline = Instant::now() + SINK_START_LIMIT;
@@ -250,7 +254,7 @@ impl DockerRunner {
             // Only the code under test talks to it, so this is its doing and may happen again.
             return Ok(RunResult { problem: Some("it brought down the fake internet".into()), ..Default::default() });
         }
-        collect(&output, events)
+        collect(&output, events, user_of(spec))
     }
 }
 
@@ -365,26 +369,55 @@ fn run_config(spec: &RunSpec) -> serde_json::Value {
         factors
             .filter_map(|factor| match factor {
                 Factor::Package(location) => Some(location.clone()),
-                Factor::Env(_) | Factor::EnvUnset(_) => None,
+                _ => None,
             })
             .collect()
     };
     let mut env = spec.secrets.environment();
     env.extend(spec.enabled.iter().filter_map(|factor| match factor {
         Factor::Env(name) => Some((name.as_str(), "true".to_owned())),
-        Factor::Package(_) | Factor::EnvUnset(_) => None,
+        _ => None,
     }));
+    let user = user_of(spec);
+    let files: BTreeMap<_, _> = spec.secrets.files().into_iter().map(|(file, text)| (rename_home(file, "node", user), text)).collect();
     serde_json::json!({
+        "user": user,
+        "later": spec.enabled.contains(&Factor::Later),
         "packages": locations(&mut spec.all.iter()),
         "disabled": locations(&mut spec.all.difference(&spec.enabled)),
         "env": env,
-        "files": spec.secrets.files(),
+        "files": files,
     })
+}
+
+fn user_of(spec: &RunSpec) -> &str {
+    let chosen = spec.enabled.iter().find_map(|factor| match factor {
+        Factor::User(name) => Some(name.as_str()),
+        _ => None,
+    });
+    chosen.unwrap_or("node")
+}
+
+/// Exchanges two users' home folders wherever they are mentioned. The same file in the
+/// home folder then has one name whoever ran the install, so that runs can be compared.
+fn rename_home<'a>(text: &'a str, a: &str, b: &str) -> Cow<'a, str> {
+    if a == b {
+        return text.into();
+    }
+    let mut parts = text.split("/home/");
+    let mut renamed = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let end = part.find(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '_' | '-')).unwrap_or(part.len());
+        let (user, rest) = part.split_at(end);
+        let user = if user == a { b } else if user == b { a } else { user };
+        renamed.extend(["/home/", user, rest]);
+    }
+    renamed.into()
 }
 
 /// Reads the evidence. Only the tracer can write to this folder, so anything missing or
 /// unexpected leaves the run marked as not completed.
-fn collect(output: &Path, events: Vec<SinkEvent>) -> anyhow::Result<RunResult> {
+fn collect(output: &Path, events: Vec<SinkEvent>, user: &str) -> anyhow::Result<RunResult> {
     let mut result = RunResult::default();
     let mut traces = BTreeMap::new();
     let mut changes: Option<Changes> = None;
@@ -401,9 +434,11 @@ fn collect(output: &Path, events: Vec<SinkEvent>) -> anyhow::Result<RunResult> {
             let exit: Option<Exit> = serde_json::from_slice(&fs::read(entry.path())?).ok();
             result.exit_code = exit.map(|exit| exit.exit_code);
         } else if name == "changes.json" {
-            changes = serde_json::from_slice(&fs::read(entry.path())?).ok();
+            let text = String::from_utf8_lossy(&fs::read(entry.path())?).into_owned();
+            changes = serde_json::from_str(&rename_home(&text, "node", user)).ok();
         } else if let Some(pid) = name.strip_prefix("trace.").and_then(|pid| pid.parse().ok()) {
-            traces.insert(pid, String::from_utf8_lossy(&fs::read(entry.path())?).into_owned());
+            let text = String::from_utf8_lossy(&fs::read(entry.path())?).into_owned();
+            traces.insert(pid, rename_home(&text, "node", user).into_owned());
         } else {
             intact = false;
         }
@@ -460,7 +495,7 @@ mod tests {
     }
 
     fn collected(files: &[(&str, &str)], events: Vec<SinkEvent>) -> RunResult {
-        collect(evidence(files).path(), events).unwrap()
+        collect(evidence(files).path(), events, "node").unwrap()
     }
 
     const EXIT: (&str, &str) = ("exit.json", r#"{"exit_code":0}"#);
@@ -491,7 +526,7 @@ mod tests {
     fn only_ordinary_files_are_read() {
         let folder = evidence(&[EXIT, UNCHANGED, ("trace.7", "")]);
         fs::create_dir(folder.path().join("trace.8")).unwrap();
-        assert!(!collect(folder.path(), Vec::new()).unwrap().completed);
+        assert!(!collect(folder.path(), Vec::new(), "node").unwrap().completed);
     }
 
     #[test]
@@ -535,5 +570,26 @@ mod tests {
         assert_eq!(config["disabled"], serde_json::json!(["b"]));
         assert_eq!(config["env"]["CI"], "true");
         assert!(config["env"]["NPM_TOKEN"].is_string() && config["files"]["/home/node/.npmrc"].is_string());
+        assert_eq!((&config["user"], &config["later"]), (&"node".into(), &false.into()));
+
+        let enabled = BTreeSet::from([Factor::Later, Factor::User("alex".into())]);
+        let config = run_config(&RunSpec { enabled, ..spec });
+        assert_eq!((&config["user"], &config["later"]), (&"alex".into(), &true.into()));
+        assert!(config["files"]["/home/alex/.npmrc"].is_string() && config["files"]["/home/node/.npmrc"].is_null());
+    }
+
+    #[test]
+    fn a_file_in_the_home_folder_has_one_name_whoever_the_user_is() {
+        let changes = r#"{"written":["/home/alex/.bashrc","/home/alexa/x"],"deleted":[],"linked":[],"altered":[]}"#;
+        let trace = "openat(AT_FDCWD</home/alex>, \".profile\", O_WRONLY) = 3</home/alex/.profile>\nunlink(\"/home/node/a\") = 0";
+        let result = collect(evidence(&[EXIT, ("changes.json", changes), ("trace.7", trace)]).path(), Vec::new(), "alex").unwrap();
+        let expected = [
+            Behaviour::Write("/home/node/.bashrc".into()),
+            Behaviour::Write("/home/alexa/x".into()),
+            Behaviour::Write("/home/node/.profile".into()),
+            // Not this user's home folder, so it must not look like it.
+            Behaviour::Delete("/home/alex/a".into()),
+        ];
+        assert_eq!(result.behaviours, BTreeSet::from(expected));
     }
 }

@@ -29,6 +29,14 @@ pub enum Factor {
     Env(String),
     /// An environment variable that must be unset for the behaviour to appear.
     EnvUnset(String),
+    /// The clock reads five years later than it is.
+    Later,
+    /// The clock must be right for the behaviour to appear.
+    NotLater,
+    /// The install runs as this user, instead of as `node`.
+    User(String),
+    /// The install must run as `node`, and not as this user, for the behaviour to appear.
+    UserNot(String),
 }
 
 pub type Factors = BTreeSet<Factor>;

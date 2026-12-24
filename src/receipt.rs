@@ -12,7 +12,8 @@ use std::{
     fmt::Write,
 };
 
-const LIMITS: &str = "This covers one tested setup: Linux, a fake internet and fake secrets. \
+const LIMITS: &str = "This covers one tested setup: Linux, a fake internet, fake secrets, \
+                      two dates and two usernames. \
                       It does not mean a package is safe. The project's own install scripts are not run.";
 /// Five or more writes or deletes inside one folder are shown as a single line.
 const GROUP_THRESHOLD: usize = 5;
@@ -29,7 +30,7 @@ pub fn render(packages: &[Package], conclusions: &Conclusions) -> String {
 fn write_receipt(
     text: &mut String,
     packages: &[Package],
-    Conclusions { findings, influence, by_cause }: &Conclusions,
+    Conclusions { findings, influence, by_cause, untested, depends_on }: &Conclusions,
 ) -> std::fmt::Result {
     if findings.is_empty() {
         writeln!(text, "No reportable behaviour seen.\n")?;
@@ -90,6 +91,10 @@ fn write_receipt(
                 }
                 None => writeln!(text, "  Secret    {}", secret_words(influence))?,
             }
+            if let Some(names) = depends_on.get(host) {
+                let names: Vec<_> = names.iter().map(|name| format!("only the fake {name}")).collect();
+                writeln!(text, "            Swapping {} was enough to change it", names.join(", or "))?;
+            }
         }
         writeln!(text)?;
     }
@@ -107,6 +112,9 @@ fn write_receipt(
     } else if !quiet.is_empty() {
         let noun = if quiet.len() == 1 { "package" } else { "packages" };
         writeln!(text, "No reportable behaviour linked to {} {noun}: {}", quiet.len(), quiet.join(", "))?;
+    }
+    if let Some(reason) = untested {
+        writeln!(text, "NOT TESTED: another date and username. {}", printable(reason))?;
     }
     writeln!(text, "\n{LIMITS}")
 }
@@ -233,6 +241,10 @@ fn write_cause(text: &mut String, label: &str, cause: &Factors, packages: &[Pack
         .filter_map(|factor| match factor {
             Factor::Env(name) => Some(format!("{name} is set")),
             Factor::EnvUnset(name) => Some(format!("{name} is not set")),
+            Factor::Later => Some("the clock is five years ahead".into()),
+            Factor::NotLater => Some("the clock is not five years ahead".into()),
+            Factor::User(name) => Some(format!("the username is {name}")),
+            Factor::UserNot(name) => Some(format!("the username is node rather than {name}")),
             Factor::Package(_) => None,
         })
         .collect();
@@ -254,7 +266,7 @@ fn name_of(place: &str, packages: &[Package]) -> String {
 fn location(factor: &Factor) -> Option<&str> {
     match factor {
         Factor::Package(location) => Some(location),
-        Factor::Env(_) | Factor::EnvUnset(_) => None,
+        _ => None,
     }
 }
 
@@ -332,7 +344,7 @@ CONTACTS  x.test                                        PROVEN
 Review:   deep 1.2.3 (a > deep)
 No reportable behaviour linked to 2 packages: a 1.2.3, b 1.2.3
 
-This covers one tested setup: Linux, a fake internet and fake secrets. It does not mean a package is safe. The project's own install scripts are not run.
+This covers one tested setup: Linux, a fake internet, fake secrets, two dates and two usernames. It does not mean a package is safe. The project's own install scripts are not run.
 "
         );
     }
@@ -362,10 +374,24 @@ This covers one tested setup: Linux, a fake internet and fake secrets. It does n
             findings: vec![contact(proven(&[&["a"], &["b"]]))],
             influence: BTreeMap::from([("x.test".into(), found(&["NPM_TOKEN"]))]),
             by_cause: BTreeMap::from([("x.test".into(), vec![one("a", Influence::NotObserved), one("b", found(&["NPM_TOKEN"]))])]),
+            ..Default::default()
         };
         let text = render(&[package("a"), package("b")], &conclusions);
         assert!(text.contains("  Secret    a 1.2.3: changing the fake secrets changed nothing that was sent\n"), "{text}");
         assert!(text.contains("  Secret    b 1.2.3: the fake NPM_TOKEN was found in what was sent\n"), "{text}");
+    }
+
+    #[test]
+    fn a_disguised_leak_says_which_secret_it_depends_on() {
+        let conclusions = Conclusions {
+            findings: vec![contact(proven(&[&["a"]]))],
+            influence: BTreeMap::from([("x.test".into(), found(&[]))]),
+            depends_on: BTreeMap::from([("x.test".into(), BTreeSet::from(["NPM_TOKEN".into(), "~/.npmrc".into()]))]),
+            ..Default::default()
+        };
+        let text = render(&[package("a")], &conclusions);
+        let words = "changed what was sent\n            Swapping only the fake NPM_TOKEN, or only the fake ~/.npmrc was enough to change it\n";
+        assert!(text.contains(words), "{text}");
     }
 
     #[test]
@@ -452,6 +478,25 @@ This covers one tested setup: Linux, a fake internet and fake secrets. It does n
         let cause = Factors::from([Factor::Package("a".into()), Factor::EnvUnset("CI".into())]);
         let text = receipt(&[contact(Verdict::Proven { causes: vec![cause] })], None);
         assert!(text.contains("  Only when CI is not set\n"), "{text}");
+    }
+
+    #[test]
+    fn the_date_and_username_read_plainly() {
+        let when = |factors: &[Factor]| {
+            let cause = factors.iter().cloned().chain([Factor::Package("a".into())]).collect();
+            receipt(&[contact(Verdict::Proven { causes: vec![cause] })], None)
+        };
+        let text = when(&[Factor::Later, Factor::User("alex".into())]);
+        assert!(text.contains("  Only when the clock is five years ahead and the username is alex\n"), "{text}");
+        let text = when(&[Factor::NotLater, Factor::UserNot("alex".into())]);
+        assert!(text.contains("  Only when the clock is not five years ahead and the username is node rather than alex\n"), "{text}");
+    }
+
+    #[test]
+    fn what_could_not_be_tested_is_said() {
+        let conclusions = Conclusions { untested: Some("with x, it fails".into()), ..Default::default() };
+        let text = render(&[package("a")], &conclusions);
+        assert!(text.contains("NOT TESTED: another date and username. with x, it fails\n"), "{text}");
     }
 
     #[test]

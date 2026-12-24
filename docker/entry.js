@@ -5,7 +5,6 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const HOME = '/home/node';
 const NPM = '/usr/local/lib/node_modules/npm/bin/npm-cli.js';
 const MAX_EVIDENCE = 512 * 1024 * 1024;
 const MAX_HASHED = 1024 * 1024;
@@ -13,13 +12,25 @@ const MAX_HASHED = 1024 * 1024;
 const config = JSON.parse(fs.readFileSync('/input/run.json', 'utf8'));
 // Left in place, this would tell a script which packages are switched off.
 fs.rmSync('/input/run.json');
+const HOME = `/home/${config.user}`;
+if (config.user !== 'node') {
+  // A real account, not only variables, because scripts can also ask the system who they are.
+  spawnSync('mv', ['/home/node', HOME]);
+  for (const file of ['/etc/passwd', '/etc/shadow', '/etc/group', '/etc/gshadow']) {
+    const lines = fs.readFileSync(file, 'utf8').split('\n');
+    const renamed = lines.map((line) => line.replace(/^node:/, `${config.user}:`).replace(':/home/node:', `:${HOME}:`));
+    fs.writeFileSync(file, renamed.join('\n'));
+  }
+}
+// Every program loads this, even one started with an empty environment.
+if (config.later) fs.writeFileSync('/etc/ld.so.preload', '/opt/whydunit/clock.so\n');
+const { uid, gid } = fs.statSync(HOME);
 // A fetched project is already in /work.
 if (fs.existsSync('/input/tree')) {
   fs.cpSync('/input/tree', '/work', { recursive: true });
   fs.rmSync('/input/tree', { recursive: true });
-  spawnSync('chown', ['-R', 'node:node', '/work']);
+  spawnSync('chown', ['-R', `${uid}:${gid}`, '/work']);
 }
-const { uid, gid } = fs.statSync(HOME);
 for (const [file, contents] of Object.entries(config.files)) {
   const folder = path.dirname(file);
   if (!fs.existsSync(folder)) {
@@ -91,13 +102,13 @@ const before = snapshot();
 const result = spawnSync(
   'strace',
   [
-    '-u', 'node', '--seccomp-bpf', '-ff', '-y', '-s', '4096', '--absolute-timestamps=format:unix,precision:ns',
+    '-u', config.user, '--seccomp-bpf', '-ff', '-y', '-s', '4096', '--absolute-timestamps=format:unix,precision:ns',
     '-e', `trace=${syscalls}`, '-o', '/out/trace',
     'node', '--require', '/opt/whydunit/switch.js', NPM, 'rebuild',
   ],
   {
     cwd: '/work',
-    env: { ...process.env, HOME, ...config.env },
+    env: { ...process.env, HOME, USER: config.user, LOGNAME: config.user, ...config.env },
     input: JSON.stringify(skipped),
     stdio: ['pipe', 'inherit', 'inherit'],
   },

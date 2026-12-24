@@ -1,13 +1,16 @@
 //! Runs a whole investigation: what happened, what caused it, and what it did with secrets.
 
 use crate::{
-    influence::{Influence, judge, swap},
+    influence::{Influence, each_alone, judge, swap},
     model::{Behaviour, Factors, Project, RunResult, RunSpec, Runner, Stage},
     secrets::Secrets,
-    verdict::{Finding, Verdict, investigate, packages_in, run_enabled, surroundings},
+    verdict::{Finding, Investigation, Verdict, investigate, packages_in, run_enabled},
 };
 use serde::Serialize;
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Conclusions {
@@ -16,6 +19,11 @@ pub struct Conclusions {
     pub influence: BTreeMap<String, Influence>,
     /// The same for each cause on its own, where a host has several.
     pub by_cause: BTreeMap<String, Vec<CauseInfluence>>,
+    /// Why the clock and username could not be changed, if they could not.
+    pub untested: Option<String>,
+    /// Where no secret could be recognised in what was sent but it still changed: the
+    /// secrets that change it when swapped alone.
+    pub depends_on: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -26,7 +34,9 @@ pub struct CauseInfluence {
 
 /// Fills in `conclusions` as it goes, so that a late failure does not lose earlier work.
 pub fn conclude(runner: &dyn Runner, project: &Project, factors: &Factors, pair: &[Secrets; 2], conclusions: &mut Conclusions) -> anyhow::Result<()> {
-    conclusions.findings = investigate(runner, project, factors, &pair[0])?;
+    let Investigation { findings, places, untested } = investigate(runner, project, factors, &pair[0])?;
+    conclusions.findings = findings;
+    conclusions.untested = untested;
     let contacts: Vec<(&String, &Verdict)> = conclusions
         .findings
         .iter()
@@ -47,12 +57,15 @@ pub fn conclude(runner: &dyn Runner, project: &Project, factors: &Factors, pair:
         Ok(judge(host, &swapped[&enabled], pair))
     };
     // Code can behave itself on a build server and not elsewhere, so check both.
-    let places = surroundings(factors);
     let packages = packages_in(factors);
+    let mut changed_in: BTreeMap<String, Factors> = BTreeMap::new();
     let mut in_every_place = |host: &str, enabled: &Factors, places: &[Factors]| -> anyhow::Result<Option<Influence>> {
         let mut strongest: Option<Influence> = None;
         for place in places {
             if let Some(found) = influence_of(host, enabled | place)? {
+                if matches!(&found, Influence::Influences { found } if found.is_empty()) {
+                    changed_in.entry(host.to_owned()).or_insert_with(|| enabled | place);
+                }
                 strongest = Some(match strongest {
                     Some(known) => known.stronger(found),
                     None => found,
@@ -84,6 +97,15 @@ pub fn conclude(runner: &dyn Runner, project: &Project, factors: &Factors, pair:
             conclusions.by_cause.insert(host.clone(), each);
         }
         conclusions.influence.insert(host.clone(), overall);
+    }
+    // The swap changed every secret at once. Only when none was recognised is it unclear which.
+    for (host, enabled) in changed_in {
+        if matches!(&conclusions.influence[&host], Influence::Influences { found } if found.is_empty()) {
+            let enough = each_alone(runner, project, factors, &enabled, pair, &host)?;
+            if !enough.is_empty() {
+                conclusions.depends_on.insert(host, enough);
+            }
+        }
     }
     Ok(())
 }
@@ -127,10 +149,7 @@ impl Runner for Recorder<'_> {
 mod tests {
     use super::*;
     use crate::{model::Factor, secrets::FILES};
-    use std::{
-        collections::BTreeSet,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn p(name: &str) -> Factor {
         Factor::Package(name.into())
@@ -188,6 +207,17 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_sent_only_after_a_date_is_found() {
+        let patient = |on: &Factors, secret: &str| match (on.contains(&p("p")), on.contains(&Factor::Later)) {
+            (true, later) => vec![if later { secret.into() } else { "hello".into() }],
+            _ => vec![],
+        };
+        let found = concluded(&[p("p"), ci(), Factor::Later, Factor::User("alex".into())], patient);
+        assert_eq!(found.findings[0].verdict, Verdict::Proven { causes: vec![Factors::from([p("p")])] });
+        assert_eq!(found.influence["x.test"], token_found());
+    }
+
+    #[test]
     fn a_leak_is_pinned_on_the_package_that_leaks() {
         let shared = |on: &Factors, secret: &str| {
             let hello = on.contains(&p("a")).then(|| "hello".to_owned());
@@ -210,6 +240,62 @@ mod tests {
         let found = concluded(&[p("a"), p("b")], noisy);
         assert_eq!(found.by_cause["x.test"][1].influence, Influence::Influences { found: BTreeSet::new() });
         assert_eq!(found.influence["x.test"], Influence::Influences { found: BTreeSet::new() });
+    }
+
+    /// Runs one package that sends what `body` makes of all the secrets it could read.
+    fn sending(body: impl Fn(&Secrets) -> String + Sync) -> (Conclusions, usize) {
+        struct Sends<F>(F, AtomicUsize);
+        impl<F: Fn(&Secrets) -> String + Sync> Runner for Sends<F> {
+            fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                let mut result = RunResult { completed: true, exit_code: Some(0), ..Default::default() };
+                if spec.enabled.contains(&p("p")) {
+                    result.behaviours.insert(Behaviour::Connect("x.test".into()));
+                    result.payloads.insert("x.test".into(), vec![(self.0)(&spec.secrets).into_bytes()]);
+                }
+                Ok(result)
+            }
+        }
+        let runner = Sends(body, AtomicUsize::new(0));
+        let mut conclusions = Conclusions::default();
+        conclude(&runner, &Project::Folder(".".into()), &Factors::from([p("p")]), &Secrets::pair(), &mut conclusions).unwrap();
+        (conclusions, runner.1.into_inner())
+    }
+
+    fn digest(text: &str) -> u64 {
+        text.bytes().fold(7, |sum, byte| sum.wrapping_mul(31).wrapping_add(byte.into()))
+    }
+
+    #[test]
+    fn a_disguised_leak_names_the_secret_it_depends_on() {
+        let (one, _) = sending(|s| digest(&s.files()[FILES[3]]).to_string());
+        assert_eq!(one.influence["x.test"], Influence::Influences { found: BTreeSet::new() });
+        assert_eq!(one.depends_on["x.test"], BTreeSet::from(["~/.ssh/id_ed25519".to_owned()]));
+        let (two, _) = sending(|s| digest(&format!("{}{}", s.files()[FILES[0]], s.environment()["NPM_TOKEN"])).to_string());
+        assert_eq!(two.depends_on["x.test"], BTreeSet::from(["NPM_TOKEN".to_owned(), "~/.aws/credentials".to_owned()]));
+    }
+
+    #[test]
+    fn no_secret_is_named_or_searched_for_without_need() {
+        for body in [|_: &Secrets| "hello".to_owned(), |s: &Secrets| s.files()[FILES[0]].clone()] {
+            let (found, runs) = sending(body);
+            assert!(found.depends_on.is_empty());
+            // Baselines, confirmations and one swap of everything, as before.
+            assert!(runs <= 40, "{runs} experiments");
+        }
+    }
+
+    #[test]
+    fn a_leak_that_needs_two_secrets_changed_at_once_names_neither() {
+        let first = std::sync::OnceLock::new();
+        let both = |s: &Secrets| {
+            let now = [digest(&s.files()[FILES[0]]), digest(&s.files()[FILES[1]])];
+            let first = first.get_or_init(|| now);
+            (now[0] != first[0] && now[1] != first[1]).to_string()
+        };
+        let (found, _) = sending(both);
+        assert_eq!(found.influence["x.test"], Influence::Influences { found: BTreeSet::new() });
+        assert!(found.depends_on.is_empty());
     }
 
     #[test]

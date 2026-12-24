@@ -12,7 +12,7 @@ use std::{
 use whydunit::{
     conclude::{Conclusions, Recorder, conclude},
     docker::{self, DockerRunner},
-    gate::{ENVIRONMENT, Outcome, passes, run_scenario},
+    gate::{Outcome, conditions, passes, run_scenario},
     model::{Factor, Factors, Project, RunResult, RunSpec, Runner, Stage},
     receipt::render,
     secrets::Secrets,
@@ -26,7 +26,7 @@ Usage: whydunit npm [folder] [options]
 Options:
   --allow-downloads               fetch the public files an install asks for, once
   --allow-downloads-from <hosts>  the same, but only from these hosts (a.com,b.com)
-  --fail-on-findings              exit with 1 if anything reportable was seen
+  --fail-on-findings              exit with 1 if anything reportable was seen or left untested
   --json <file>                   save the full result
   --log <file>                    save the raw evidence of every experiment
   --help, --version";
@@ -135,7 +135,7 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
         let noun = if packages.len() == 1 { "package runs" } else { "packages run" };
         eprintln!("{} {noun} code during install. Experimenting...", packages.len());
         let mut factors: Factors = packages.iter().map(|p| Factor::Package(p.location.clone())).collect();
-        factors.extend(ENVIRONMENT.iter().map(|name| Factor::Env((*name).into())));
+        factors.extend(conditions());
         let pair = Secrets::pair();
         if options.allow_downloads {
             downloaded = supply_downloads(&runner, &fetched.project(), &factors, &pair[0], &options.hosts)?;
@@ -160,6 +160,8 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
             "findings": conclusions.findings,
             "influence": conclusions.influence,
             "by_cause": conclusions.by_cause,
+            "untested": conclusions.untested,
+            "depends_on": conclusions.depends_on,
             "downloads": downloaded,
         });
         save(json, &report)?;
@@ -174,7 +176,7 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
         println!("INCOMPLETE: the secret test did not finish, so this result says nothing about secrets that are not listed.");
     }
     outcome?;
-    Ok(!options.fail_on_findings || conclusions.findings.is_empty())
+    Ok(!options.fail_on_findings || (conclusions.findings.is_empty() && conclusions.untested.is_none()))
 }
 
 /// Finds what the install downloads, a layer at a time, since one file or redirect can

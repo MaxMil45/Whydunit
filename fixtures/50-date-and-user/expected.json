@@ -1,0 +1,13 @@
+{
+  "findings": [
+    {
+      "behaviour": { "Connect": "both.test" },
+      "causes": [[{ "Package": "patient" }, "Later", { "User": "alex" }]]
+    },
+    {
+      "behaviour": { "Connect": "until.test" },
+      "causes": [[{ "Package": "expired" }, "NotLater"]]
+    }
+  ],
+  "influence": { "both.test": "NotObserved", "until.test": "NotObserved" }
+}

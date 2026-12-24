@@ -52,7 +52,8 @@ pub fn minimise(start: &Factors, present: &mut Oracle) -> anyhow::Result<Factors
 /// Finds every minimal cause within each of the `starts`, by asking of each cause
 /// found: with any one member gone, does the behaviour still happen some other way?
 /// Returns `None` if there are too many to list, so that nobody is left out silently.
-pub fn cause_sets(starts: &[&Factors], present: &mut Oracle) -> anyhow::Result<Option<Vec<Factors>>> {
+/// The `likely` causes, if they turn out to be right, are found with fewer experiments.
+pub fn cause_sets(starts: &[&Factors], likely: &[Factors], present: &mut Oracle) -> anyhow::Result<Option<Vec<Factors>>> {
     let mut known = BTreeMap::new();
     let mut present = |set: &Factors| -> anyhow::Result<bool> {
         if let Some(&answer) = known.get(set) {
@@ -79,7 +80,14 @@ pub fn cause_sets(starts: &[&Factors], present: &mut Oracle) -> anyhow::Result<O
             Some(cause) => cause.clone(),
             None if causes.len() == MAX_ALTERNATIVES => return Ok(None),
             None => {
-                let cause = minimise(&set, &mut present)?;
+                let mut cause = None;
+                for guess in likely.iter().filter(|guess| guess.is_subset(&set)) {
+                    if is_minimal(guess, &mut present)? {
+                        cause = Some(guess.clone());
+                        break;
+                    }
+                }
+                let cause = cause.map_or_else(|| minimise(&set, &mut present), Ok)?;
                 causes.push(cause.clone());
                 cause
             }
@@ -91,6 +99,21 @@ pub fn cause_sets(starts: &[&Factors], present: &mut Oracle) -> anyhow::Result<O
         }
     }
     Ok(Some(causes))
+}
+
+/// Whether a set shows the behaviour, and stops when any one member is removed.
+fn is_minimal(set: &Factors, present: &mut Oracle) -> anyhow::Result<bool> {
+    if !present(set)? {
+        return Ok(false);
+    }
+    for member in set.iter().filter(|_| set.len() > 1) {
+        let mut rest = set.clone();
+        rest.remove(member);
+        if present(&rest)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -107,7 +130,7 @@ mod tests {
     }
 
     fn found(all: &Factors, present: &mut Oracle) -> anyhow::Result<Vec<Factors>> {
-        Ok(cause_sets(&[all], present)?.expect("few enough causes to list"))
+        Ok(cause_sets(&[all], &[], present)?.expect("few enough causes to list"))
     }
 
     #[test]
@@ -149,6 +172,19 @@ mod tests {
     }
 
     #[test]
+    fn a_right_guess_is_quick_and_a_wrong_one_does_no_harm() {
+        for (guess, limit) in [(Factors::from([p(3), p(31)]), 6), (Factors::from([p(3)]), 80), (Factors::from([p(3), p(9), p(31)]), 80)] {
+            let mut calls = 0;
+            let sets = cause_sets(&[&packages()], &[guess], &mut |set| {
+                calls += 1;
+                Ok(set.contains(&p(3)) && set.contains(&p(31)))
+            });
+            assert_eq!(sets.unwrap().unwrap(), [Factors::from([p(3), p(31)])]);
+            assert!(calls <= limit, "{calls} experiments");
+        }
+    }
+
+    #[test]
     fn same_experiment_is_not_repeated() {
         let mut seen = std::collections::BTreeSet::new();
         found(&packages(), &mut |set| {
@@ -171,14 +207,14 @@ mod tests {
         let packages = packages();
         let all: Factors = packages.iter().cloned().chain([ci.clone()]).collect();
         let mut present = |set: &Factors| Ok(set.contains(&p(1)) || (set.contains(&p(2)) && !set.contains(&ci)));
-        let mut sets = cause_sets(&[&all, &packages], &mut present).unwrap().unwrap();
+        let mut sets = cause_sets(&[&all, &packages], &[], &mut present).unwrap().unwrap();
         sets.sort();
         assert_eq!(sets, [Factors::from([p(1)]), Factors::from([p(2)])]);
     }
 
     #[test]
     fn too_many_alternatives_are_not_cut_short_silently() {
-        assert_eq!(cause_sets(&[&packages()], &mut |set| Ok(!set.is_empty())).unwrap(), None);
+        assert_eq!(cause_sets(&[&packages()], &[], &mut |set| Ok(!set.is_empty())).unwrap(), None);
     }
 
     #[test]

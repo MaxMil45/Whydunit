@@ -1,0 +1,9 @@
+{
+  "findings": [
+    {
+      "behaviour": { "Connect": "greeter.test" },
+      "causes": [[{ "Package": "greeter" }]]
+    }
+  ],
+  "influence": { "greeter.test": "NotObserved" }
+}
