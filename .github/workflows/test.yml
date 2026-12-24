@@ -58,6 +58,8 @@ jobs:
           JSON: ${{ steps.first.outputs.json }}
         run: |
           grep -q opencollective.com "$HTML"
+          grep -q 'your project &gt; @nestjs/core' "$HTML"
+          jq -e 'any(.packages[]; .chain.names == ["@nestjs/core"])' "$JSON"
           jq -e '.error == null and any(.findings[]; .behaviour.Connect == "opencollective.com")' "$JSON"
       - env:
           SARIF: ${{ steps.first.outputs.sarif }}

@@ -204,8 +204,12 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
 fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
     let runner = DockerRunner::new(REAL_RUN_LIMIT)?;
     eprintln!("Downloading packages without running them...");
-    let fetched = runner.fetch(Path::new(options.folder.unwrap_or(".")))?;
+    let folder = Path::new(options.folder.unwrap_or("."));
+    let fetched = runner.fetch(folder)?;
     run.packages.clone_from(&fetched.packages);
+    if let Ok(lock) = fs::read_to_string(folder.join("package-lock.json")) {
+        whydunit::lockfile::explain(&lock, &mut run.packages);
+    }
     let packages = &run.packages;
     if packages.is_empty() {
         if let Some(log) = options.log {

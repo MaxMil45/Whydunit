@@ -272,6 +272,7 @@ pub struct Package {
     pub location: String,
     pub name: String,
     pub version: String,
+    pub chain: Option<crate::lockfile::Chain>,
 }
 
 /// A downloaded project, kept as an image until this is dropped.

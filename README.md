@@ -15,12 +15,20 @@ This is real output from a project with six packages that run install scripts:
 CONTACTS  opencollective.com                            PROVEN
   Cause     @nestjs/core 11.0.10
   Only when CI is not set
+  Chain     your project > @nestjs/core
+  Review    Start with @nestjs/core.
   Evidence  present 5/5 runs with this alone, 0/5 without it
   Secret    changing the fake secrets changed nothing that was sent
 ```
 
 That one is a harmless funding message, but it only runs away from build servers, so a check
 made only in CI would miss it.
+
+For each proven cause, the chain shows a shortest route through the lockfile to that
+installed copy. Start your review at the first dependency. Other direct dependencies
+may also bring it in, so the report counts them too. The chain uses installed names
+(including npm aliases) and is unavailable for version 1 lockfiles or missing paths.
+A change to the chain alone does not fail a baseline check.
 
 ## Try it
 

@@ -206,6 +206,15 @@ mod tests {
     }
 
     #[test]
+    fn chains_are_context_only_even_for_an_old_baseline() {
+        let saved = example();
+        let mut packages = saved.packages.clone();
+        packages[0].chain = Some(crate::lockfile::Chain { names: vec!["tool".into()], other_direct_dependencies: 1 });
+        let diff = saved.compare(&packages, &saved.conclusions);
+        assert!(!diff.fails() && diff.unchanged.len() == 1 && diff.versions.is_empty());
+    }
+
+    #[test]
     fn baseline_labels_additions_removals_and_version_changes() {
         let baseline = example();
         let mut packages = baseline.packages.clone();
