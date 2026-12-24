@@ -1,4 +1,4 @@
-﻿"""Write one bounded Markdown summary for the job and the optional PR comment."""
+"""Write one bounded Markdown summary for the job and the optional PR comment."""
 
 import html
 import json
@@ -70,7 +70,7 @@ def summary(result, receipt):
         text = "\n".join(changes(result))
         active = bool(diff["new"]) or diff["new_untested"]
     # One HTML block, even across blank lines. No raw mentions or Markdown links.
-    escaped = html.escape(text).translate(str.maketrans({c: f"&#{ord(c)};" for c in "\n\r@[]!:#\x60"}))
+    escaped = html.escape(text, quote=False).translate(str.maketrans({c: f"&#{ord(c)};" for c in "\n\r@[]!:#\x60"}))
     if len(escaped) > 60000:
         escaped = escaped[:60000] + "… See the HTML report for more."
     return f"## Whydunit\n\n<pre><code>{escaped}</code></pre>\n", active

@@ -1,4 +1,4 @@
-﻿import html
+import html
 import os
 import subprocess
 import unittest
@@ -34,6 +34,7 @@ class ActionTests(unittest.TestCase):
                 self.assertNotIn(token, text)
         self.assertNotIn("\u202e", body)
         self.assertIn("@team", html.unescape(body))
+        self.assertIn("npm 'my app' & \"b\"", html.unescape(summary(result, "npm 'my app' & \"b\"")[0]))
         self.assertLess(len(summary(result, "&" * 90000)[0]), 65535)
 
     def test_no_new_findings_only_updates_an_existing_comment(self):

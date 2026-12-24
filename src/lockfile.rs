@@ -1,4 +1,4 @@
-﻿//! Explain installed copies using the lockfile's dependency edges, including hoisted packages.
+//! Explain installed copies using the lockfile's dependency edges, including hoisted packages.
 
 use crate::docker::Package;
 use serde::{Deserialize, Serialize};

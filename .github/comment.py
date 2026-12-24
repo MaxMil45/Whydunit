@@ -1,4 +1,4 @@
-﻿"""Update only the comment left by this action's GitHub Actions bot."""
+"""Update only the comment left by this action's GitHub Actions bot."""
 
 import json
 import os

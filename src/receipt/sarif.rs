@@ -1,4 +1,4 @@
-﻿//! GitHub code scanning follows a finding by its identity, not its current line number.
+//! GitHub code scanning follows a finding by its identity, not its current line number.
 
 use super::*;
 use serde::Deserialize;
