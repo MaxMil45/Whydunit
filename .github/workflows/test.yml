@@ -38,6 +38,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --locked -- --ignored --test-threads=1
+  # The action as other projects use it: one real install, then the same again as its own baseline.
+  action:
+    if: ${{ !inputs.installs }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: first
+        uses: ./
+        with:
+          folder: projects/nest
+          fail-on-findings: 'false'
+      - env:
+          HTML: ${{ steps.first.outputs.html }}
+          JSON: ${{ steps.first.outputs.json }}
+        run: |
+          grep -q opencollective.com "$HTML"
+          jq -e '.error == null and any(.findings[]; .behaviour.Connect == "opencollective.com")' "$JSON"
+      - id: second
+        uses: ./
+        with:
+          folder: projects/nest
+          baseline: ${{ steps.first.outputs.json }}
+      - env:
+          JSON: ${{ steps.second.outputs.json }}
+        run: jq -e '(.comparison.new | length) == 0 and (.comparison.unchanged | length) > 0' "$JSON"
   # Every planted scenario, split over several machines because together they take over an
   # hour. It only runs when asked for.
   scenarios:
