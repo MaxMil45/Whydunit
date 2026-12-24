@@ -6,6 +6,7 @@ pub mod docker;
 pub mod gate;
 pub mod image;
 pub mod influence;
+pub mod lockfile;
 pub mod model;
 pub mod pattern;
 pub mod policy;

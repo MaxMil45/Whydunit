@@ -86,7 +86,7 @@ mod tests {
     #[test]
     fn untrusted_text_stays_visible_and_inert() {
         let attack = "<script>\"&'\u{1b}\n\u{202e}\u{2066}";
-        let packages = [Package { name: attack.into(), location: attack.into(), version: attack.into() }];
+        let packages = [Package { name: attack.into(), location: attack.into(), version: attack.into(), chain: None }];
         let conclusions = Conclusions {
             findings: vec![Finding {
                 behaviour: Behaviour::Connect(attack.into()),
@@ -100,7 +100,8 @@ mod tests {
         let downloads = BTreeSet::from([format!("https://x.test/{attack}")]);
         let page = report(&packages, &conclusions, Some(attack), &downloads, Some(attack), None);
         assert!(page.contains("INCOMPLETE INVESTIGATION"));
-        assert_eq!(page.matches(r"&lt;script&gt;&quot;&amp;&#39;\u{1b}\n\u{202e}\u{2066}").count(), 9);
+        assert!(page.contains("Unavailable for &lt;script&gt;"));
+        assert_eq!(page.matches(r"&lt;script&gt;&quot;&amp;&#39;\u{1b}\n\u{202e}\u{2066}").count(), 10);
         assert!(!page.contains(['\u{1b}', '\u{202e}', '\u{2066}']));
         assert!(!page.contains("<script") && !page.contains("href=") && !page.contains("src="));
     }
@@ -117,7 +118,7 @@ mod tests {
         }
         conclusions.findings[0].verdict = Verdict::Intermittent { seen: 2 };
         conclusions.influence.insert("secret.test".into(), Influence::Influences { found: BTreeSet::new() });
-        let packages = [Package { name: "p".into(), location: "p".into(), version: "1".into() }];
+        let packages = [Package { name: "p".into(), location: "p".into(), version: "1".into(), chain: None }];
         let page = report(&packages, &conclusions, None, &BTreeSet::new(), None, None);
         assert_eq!(page.matches("<article").count(), 5);
         for text in [page, render(&packages, &conclusions)] {

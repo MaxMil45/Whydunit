@@ -193,6 +193,20 @@ fn details(finding: &Finding, packages: &[Package], conclusions: &Conclusions) -
                     rows.push(("Only when", conditions));
                 }
             }
+            for place in causes.iter().flatten().filter_map(location).collect::<BTreeSet<_>>() {
+                let chain = packages.iter().find(|p| p.location == place).and_then(|p| p.chain.as_ref());
+                if let Some(chain) = chain && let Some(first) = chain.names.first() {
+                    rows.push(("Chain", format!("your project > {}", chain.names.join(" > "))));
+                    let others = match chain.other_direct_dependencies {
+                        0 => String::new(),
+                        1 => ". One other direct dependency also brings it in".into(),
+                        n => format!(". {n} other direct dependencies also bring it in"),
+                    };
+                    rows.push(("Review", format!("Start with {first}{others}.")));
+                } else {
+                    rows.push(("Chain", format!("Unavailable for {place}")));
+                }
+            }
             for place in &finding.rewritten {
                 rows.push(("Note", format!("{} ran files changed by its partner, so it may be innocent", name_of(place, packages))));
             }
@@ -370,7 +384,7 @@ mod tests {
 
     fn package(location: &str) -> Package {
         let name = location.rsplit("node_modules/").next().unwrap().to_owned();
-        Package { location: location.into(), name, version: "1.2.3".into() }
+        Package { location: location.into(), name, version: "1.2.3".into(), chain: None }
     }
 
     fn set(names: &[&str]) -> Factors {
@@ -413,6 +427,7 @@ Whydunit proved what caused the one behaviour it observed, and fake secrets affe
 CONTACTS  x.test                                        PROVEN
   Cause     deep 1.2.3 (a > deep)
   Only when CI is set
+  Chain     Unavailable for a/node_modules/deep
   Evidence  present 5/5 runs with this alone, 0/5 without it
   Secret    the fake NPM_TOKEN was found in what was sent
 
@@ -422,6 +437,24 @@ No reportable behaviour linked to 2 packages: a 1.2.3, b 1.2.3
 This covers one tested setup: Linux, a fake internet, fake secrets, two dates and two usernames. It does not mean a package is safe. The project's own install scripts are not run.
 "
         );
+    }
+
+    #[test]
+    fn chains_are_escaped_in_both_reports_and_round_trip_in_json() {
+        let attack = "<img onerror=x>\n\u{1b}\u{202e}";
+        let mut p = package("a");
+        p.chain = Some(crate::lockfile::Chain { names: vec![attack.into(), "a".into()], other_direct_dependencies: 1 });
+        assert_eq!(serde_json::from_str::<Package>(&serde_json::to_string(&p).unwrap()).unwrap(), p);
+        let packages = [p, package("b")];
+        let c = Conclusions { findings: vec![contact(proven(&[&["a", "b"]]))], ..Default::default() };
+        let text = render(&packages, &c);
+        let page = report(&packages, &c, None, &BTreeSet::new(), None, None);
+        assert!(text.contains(r"your project > <img onerror=x>\n\u{1b}\u{202e} > a"));
+        assert!(page.contains("your project &gt; &lt;img") && !page.contains("<img"));
+        for output in [text, page] {
+            assert!(!output.contains(['\u{1b}', '\u{202e}']));
+            assert!(output.contains("One other direct dependency") && output.contains("Unavailable for b"));
+        }
     }
 
     #[test]
