@@ -1,5 +1,8 @@
 //! Writes what was found in plain words, claiming no more than was shown.
 
+mod html;
+pub use html::report;
+
 use crate::{
     conclude::Conclusions,
     docker::Package,
@@ -12,6 +15,8 @@ use std::{
     fmt::Write,
 };
 
+pub const RETRY_WARNING: &str = "A missing download may have stopped the install. Review the hosts first. \
+    Package-chosen addresses can send information to real servers. Only retry with hosts you approve.";
 const LIMITS: &str = "This covers one tested setup: Linux, a fake internet, fake secrets, \
                       two dates and two usernames. \
                       It does not mean a package is safe. The project's own install scripts are not run.";
@@ -19,82 +24,79 @@ const LIMITS: &str = "This covers one tested setup: Linux, a fake internet, fake
 const GROUP_THRESHOLD: usize = 5;
 
 pub fn render(packages: &[Package], conclusions: &Conclusions) -> String {
-    if packages.is_empty() {
-        return format!("No package runs code during install.\n\n{LIMITS}\n");
-    }
     let mut text = String::new();
     write_receipt(&mut text, packages, conclusions).expect("writing to a string cannot fail");
     text
 }
 
-fn write_receipt(
-    text: &mut String,
-    packages: &[Package],
-    Conclusions { findings, influence, by_cause, untested, depends_on }: &Conclusions,
-) -> std::fmt::Result {
-    if findings.is_empty() {
-        writeln!(text, "No reportable behaviour seen.\n")?;
+fn secret_contact(finding: &Finding, conclusions: &Conclusions) -> bool {
+    matches!(&finding.behaviour, Behaviour::Connect(host)
+        if matches!(conclusions.influence.get(host), Some(Influence::Influences { .. })))
+}
+
+fn summary(packages: &[Package], conclusions: &Conclusions) -> String {
+    let findings = &conclusions.findings;
+    if packages.is_empty() {
+        return "No package runs code during install.".into();
     }
-    let entries = group_findings(findings);
+    if findings.is_empty() {
+        return "No reportable behaviour seen.".into();
+    }
+    let proven = findings.iter().filter(|f| matches!(f.verdict, Verdict::Proven { .. })).count();
+    let secrets = findings.iter().filter(|f| secret_contact(f, conclusions)).count();
+    let total = findings.len();
+    let result = match (proven, total) {
+        (1, 1) => "Whydunit proved what caused the one behaviour it observed".into(),
+        (0, 1) => "Whydunit observed one behaviour but could not prove its cause".into(),
+        _ => format!("Whydunit proved a cause for {proven} of {total} observed behaviours"),
+    };
+    let extra = match secrets {
+        0 => String::new(),
+        1 => ", and fake secrets affected what was sent to 1 host".into(),
+        _ => format!(", and fake secrets affected what was sent to {secrets} hosts"),
+    };
+    format!("{result}{extra}.")
+}
+
+fn ordered(conclusions: &Conclusions) -> Vec<&Finding> {
+    let mut findings: Vec<_> = conclusions.findings.iter().collect();
+    findings.sort_by_key(|f| {
+        let unproven = !matches!(f.verdict, Verdict::Proven { .. });
+        let priority = match f.behaviour {
+            Behaviour::Connect(_) if secret_contact(f, conclusions) => 0,
+            Behaviour::Connect(_) => 1,
+            Behaviour::Read(_) => 2,
+            _ => 3,
+        };
+        (unproven, priority)
+    });
+    findings
+}
+
+fn write_receipt(text: &mut String, packages: &[Package], conclusions: &Conclusions) -> std::fmt::Result {
+    writeln!(text, "{}\n", summary(packages, conclusions))?;
+    let entries = group_findings(ordered(conclusions));
     let mut named = BTreeSet::new();
     let mut unexplained = 0;
     for entry in entries {
-        let verdict = match entry.verdict {
-            Verdict::Proven { .. } => "PROVEN",
-            Verdict::Intermittent { .. } => "INTERMITTENT",
-            Verdict::Inconclusive { .. } => "INCONCLUSIVE",
-        };
-        let what = printable(&entry.what);
-        if what.len() >= 45 {
-            writeln!(text, "{:<10}{what}  {verdict}", entry.verb)?;
+        let (verb, what) = action(&entry.finding.behaviour);
+        let what = printable(entry.group.as_deref().unwrap_or(what));
+        let verdict = status(entry.finding);
+        if let Verdict::Proven { causes } = &entry.finding.verdict {
+            named.extend(causes.iter().flatten().filter_map(location));
         } else {
-            writeln!(text, "{:<10}{what:<46}{verdict}", entry.verb)?;
+            if unexplained == 0 {
+                writeln!(text, "WITHOUT A PROVEN CAUSE\n")?;
+            }
+            unexplained += entry.count;
         }
-        match entry.verdict {
-            Verdict::Proven { causes } => {
-                for (n, cause) in causes.iter().enumerate() {
-                    let label = if n == 0 { "Cause    " } else { "     or  " };
-                    write_cause(text, label, cause, packages)?;
-                    named.extend(cause.iter().filter_map(location));
-                }
-                for place in entry.rewritten {
-                    writeln!(text, "  Note      {} ran files changed by its partner, so it may be innocent", name_of(place, packages))?;
-                }
-                if entry.rewritten.is_empty() && causes.iter().any(|cause| cause.iter().filter_map(location).count() > 1) {
-                    writeln!(text, "  Note      One may only be reacting to the other, so check what each does")?;
-                }
-                if causes.len() == 1 {
-                    writeln!(text, "  Evidence  present {REPEATS}/{REPEATS} runs with this alone, 0/{REPEATS} without it")?;
-                } else {
-                    writeln!(text, "  Evidence  each does it alone in {REPEATS}/{REPEATS} runs, 0/{REPEATS} without any")?;
-                    writeln!(text, "            There are at least these causes; there may be others.")?;
-                }
-            }
-            Verdict::Intermittent { seen } => {
-                unexplained += entry.count;
-                writeln!(text, "  Why       seen in only {seen} of {REPEATS} identical runs, so no cause is named")?;
-            }
-            Verdict::Inconclusive { reason } => {
-                unexplained += entry.count;
-                writeln!(text, "  Why       {}", printable(reason))?;
-            }
+        if what.len() >= 45 {
+            writeln!(text, "{verb:<10}{what}  {verdict}")?;
+        } else {
+            writeln!(text, "{verb:<10}{what:<46}{verdict}")?;
         }
-        if let Some(host) = entry.host
-            && let Some(influence) = influence.get(host)
-        {
-            match by_cause.get(host) {
-                Some(each) => {
-                    for one in each {
-                        let names: Vec<_> = one.cause.iter().filter_map(location).map(|place| name_of(place, packages)).collect();
-                        writeln!(text, "  Secret    {}: {}", names.join(" and "), secret_words(&one.influence))?;
-                    }
-                }
-                None => writeln!(text, "  Secret    {}", secret_words(influence))?,
-            }
-            if let Some(names) = depends_on.get(host) {
-                let names: Vec<_> = names.iter().map(|name| format!("only the fake {name}")).collect();
-                writeln!(text, "            Swapping {} was enough to change it", names.join(", or "))?;
-            }
+        for (label, value) in details(entry.finding, packages, conclusions) {
+            writeln!(text, "  {label:<10}{}", printable(&value))?;
         }
         writeln!(text)?;
     }
@@ -113,7 +115,7 @@ fn write_receipt(
         let noun = if quiet.len() == 1 { "package" } else { "packages" };
         writeln!(text, "No reportable behaviour linked to {} {noun}: {}", quiet.len(), quiet.join(", "))?;
     }
-    if let Some(reason) = untested {
+    if let Some(reason) = &conclusions.untested {
         writeln!(text, "NOT TESTED: another date and username. {}", printable(reason))?;
     }
     writeln!(text, "\n{LIMITS}")
@@ -130,20 +132,84 @@ fn secret_words(influence: &Influence) -> String {
     }
 }
 
+fn status(finding: &Finding) -> &'static str {
+    match finding.verdict {
+        Verdict::Proven { .. } => "PROVEN",
+        Verdict::Intermittent { .. } => "INTERMITTENT",
+        Verdict::Inconclusive { .. } => "INCONCLUSIVE",
+    }
+}
+
+fn action(behaviour: &Behaviour) -> (&'static str, &str) {
+    match behaviour {
+        Behaviour::Connect(host) => ("CONTACTS", host),
+        Behaviour::Read(path) => ("READS", path),
+        Behaviour::Write(path) => ("WRITES", path),
+        Behaviour::Delete(path) => ("DELETES", path),
+        Behaviour::Exec(path) => ("RUNS", path),
+        Behaviour::Probe(path) => ("LOOKS FOR", path),
+        Behaviour::Tamper(path) => ("ALTERS", path),
+    }
+}
+
+fn details(finding: &Finding, packages: &[Package], conclusions: &Conclusions) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    match &finding.verdict {
+        Verdict::Proven { causes } => {
+            for (n, cause) in causes.iter().enumerate() {
+                let (names, conditions) = describe_cause(cause, packages);
+                rows.push((if n == 0 { "Cause" } else { "     or" }, names));
+                if !conditions.is_empty() {
+                    rows.push(("Only when", conditions));
+                }
+            }
+            for place in &finding.rewritten {
+                rows.push(("Note", format!("{} ran files changed by its partner, so it may be innocent", name_of(place, packages))));
+            }
+            if finding.rewritten.is_empty() && causes.iter().any(|cause| cause.iter().filter_map(location).count() > 1) {
+                rows.push(("Note", "One may only be reacting to the other, so check what each does".into()));
+            }
+            if causes.len() == 1 {
+                rows.push(("Evidence", format!("present {REPEATS}/{REPEATS} runs with this alone, 0/{REPEATS} without it")));
+            } else {
+                rows.push(("Evidence", format!("each does it alone in {REPEATS}/{REPEATS} runs, 0/{REPEATS} without any")));
+                rows.push(("", "There are at least these causes. There may be others.".into()));
+            }
+        }
+        Verdict::Intermittent { seen } => rows.push(("Why", format!("seen in only {seen} of {REPEATS} identical runs, so no cause is named"))),
+        Verdict::Inconclusive { reason } => rows.push(("Why", reason.clone())),
+    }
+    if let Behaviour::Connect(host) = &finding.behaviour {
+        if let Some(each) = conclusions.by_cause.get(host) {
+            for one in each {
+                let (names, conditions) = describe_cause(&one.cause, packages);
+                let when = if conditions.is_empty() { String::new() } else { format!(" when {conditions}") };
+                rows.push(("Secret", format!("{names}{when}: {}", secret_words(&one.influence))));
+            }
+        } else if let Some(influence) = conclusions.influence.get(host) {
+            rows.push(("Secret", secret_words(influence)));
+        } else {
+            rows.push(("Secret", "no result was available for this contact".into()));
+        }
+        if let Some(names) = conclusions.depends_on.get(host) {
+            let names: Vec<_> = names.iter().map(|name| format!("only the fake {name}")).collect();
+            rows.push(("", format!("Swapping {} was enough to change it", names.join(", or "))));
+        }
+    }
+    rows
+}
+
 struct Entry<'a> {
-    verb: &'static str,
-    what: String,
-    host: Option<&'a str>,
-    verdict: &'a Verdict,
-    rewritten: &'a BTreeSet<String>,
+    finding: &'a Finding,
+    group: Option<String>,
     count: usize,
 }
 
 /// Collapses large bursts of writes or deletes inside one folder (such as an
 /// unpacked browser cache) when they share the exact same verdict.
-fn group_findings(findings: &[Finding]) -> Vec<Entry<'_>> {
+fn group_findings(findings: Vec<&Finding>) -> Vec<Entry<'_>> {
     let mut groups: BTreeMap<(&'static str, String), Vec<(&Verdict, usize)>> = BTreeMap::new();
-    for finding in findings {
+    for finding in &findings {
         let Some((verb, folder)) = groupable(&finding.behaviour) else { continue };
         let buckets = groups.entry((verb, folder)).or_default();
         if let Some((_, count)) = buckets.iter_mut().find(|(v, _)| *v == &finding.verdict) {
@@ -167,27 +233,11 @@ fn group_findings(findings: &[Finding]) -> Vec<Entry<'_>> {
                     continue;
                 }
                 done.push(&finding.verdict);
-                entries.push(Entry {
-                    verb,
-                    what: format!("{folder}/... ({count} files)"),
-                    host: None,
-                    verdict: &finding.verdict,
-                    rewritten: &finding.rewritten,
-                    count,
-                });
+                entries.push(Entry { finding, group: Some(format!("{folder}/... ({count} files)")), count });
                 continue;
             }
         }
-        let (verb, what, host) = match &finding.behaviour {
-            Behaviour::Connect(host) => ("CONTACTS", host.as_str(), Some(host.as_str())),
-            Behaviour::Read(path) => ("READS", path.as_str(), None),
-            Behaviour::Write(path) => ("WRITES", path.as_str(), None),
-            Behaviour::Delete(path) => ("DELETES", path.as_str(), None),
-            Behaviour::Exec(path) => ("RUNS", path.as_str(), None),
-            Behaviour::Probe(path) => ("LOOKS FOR", path.as_str(), None),
-            Behaviour::Tamper(path) => ("ALTERS", path.as_str(), None),
-        };
-        entries.push(Entry { verb, what: what.to_owned(), host, verdict: &finding.verdict, rewritten: &finding.rewritten, count: 1 });
+        entries.push(Entry { finding, group: None, count: 1 });
     }
     entries
 }
@@ -230,7 +280,7 @@ fn group_folder(path: &str) -> Option<String> {
     Some(format!("/{}", dirs[..depth].join("/")))
 }
 
-fn write_cause(text: &mut String, label: &str, cause: &Factors, packages: &[Package]) -> std::fmt::Result {
+fn describe_cause(cause: &Factors, packages: &[Package]) -> (String, String) {
     let names: Vec<String> = cause
         .iter()
         .filter_map(location)
@@ -249,14 +299,7 @@ fn write_cause(text: &mut String, label: &str, cause: &Factors, packages: &[Pack
         })
         .collect();
     let together = if names.len() > 1 { ", only together" } else { "" };
-    if names.is_empty() {
-        return writeln!(text, "  {label} {}", conditions.join(" and "));
-    }
-    writeln!(text, "  {label} {}{together}", names.join(" and "))?;
-    if !conditions.is_empty() {
-        writeln!(text, "  Only when {}", conditions.join(" and "))?;
-    }
-    Ok(())
+    (format!("{}{together}", names.join(" and ")), conditions.join(" and "))
 }
 
 fn name_of(place: &str, packages: &[Package]) -> String {
@@ -280,7 +323,7 @@ fn describe(package: &Package) -> String {
 
 /// Paths and names come from the code under test, so they may hold terminal commands,
 /// or invisible characters that make one name look like another.
-fn printable(text: &str) -> String {
+pub fn printable(text: &str) -> String {
     let hidden = |c: char| {
         c.is_control() || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
     };
@@ -335,6 +378,8 @@ mod tests {
         assert_eq!(
             text,
             "\
+Whydunit proved what caused the one behaviour it observed, and fake secrets affected what was sent to 1 host.
+
 CONTACTS  x.test                                        PROVEN
   Cause     deep 1.2.3 (a > deep)
   Only when CI is set
@@ -413,7 +458,7 @@ This covers one tested setup: Linux, a fake internet, fake secrets, two dates an
             (Behaviour::Tamper("/p".into()), "ALTERS    /p "),
         ] {
             let text = receipt(&[finding(behaviour, proven(&[&["a"]]))], None);
-            assert!(text.starts_with(start), "{text}");
+            assert!(text.lines().any(|line| line.starts_with(start)), "{text}");
         }
     }
 

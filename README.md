@@ -40,12 +40,17 @@ container. Your source code, `.env` and `.npmrc` are not.
 | `--allow-downloads` | Fetches the public files an install asks for once, then replays them offline |
 | `--allow-downloads-from <hosts>` | The same, but only from these hosts, such as `github.com,cdn.example.com` |
 | `--fail-on-findings` | Exits with 1 if anything reportable was seen, or could not be tested, for use in CI |
+| `--report <file.html>` | Saves a self-contained report you can share or print |
 | `--json <file>` | Saves the full result |
 | `--log <file>` | Saves the raw evidence of every experiment |
 
 **Downloads reach real servers.** With `--allow-downloads`, a package chooses the addresses, and a
 web address can carry information. Whydunit refuses private networks and any address containing a
 fake secret, and prints each address before it is fetched. Nothing is downloaded unless you ask.
+
+If an offline install fails, check the suggested hosts before retrying. If the command shows
+`<hosts>`, fill in only hosts you have verified. An incomplete report keeps whatever evidence was
+available. Review package names, file paths and download URLs before sharing it.
 
 ## How it works
 
