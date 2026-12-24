@@ -23,6 +23,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: python3 .github/test_action.py
       - run: python3 docs/installs/summarize.py
   oldest-rust:
     if: ${{ !inputs.installs }}
@@ -60,6 +61,15 @@ jobs:
           grep -q 'your project &gt; @nestjs/core' "$HTML"
           jq -e 'any(.packages[]; .chain.names == ["@nestjs/core"])' "$JSON"
           jq -e '.error == null and any(.findings[]; .behaviour.Connect == "opencollective.com")' "$JSON"
+      - env:
+          SARIF: ${{ steps.first.outputs.sarif }}
+        run: |
+          line=$(grep -n '"node_modules/@nestjs/core":' projects/nest/package-lock.json | cut -d: -f1)
+          jq -e --argjson line "$line" '
+            .version == "2.1.0" and .runs[0].invocations[0].executionSuccessful and
+            any(.runs[0].results[]; .ruleId == "contact" and
+              .locations[0].physicalLocation == {artifactLocation: {uri: "projects/nest/package-lock.json"}, region: {startLine: $line}})
+          ' "$SARIF"
       - id: second
         uses: ./
         with:

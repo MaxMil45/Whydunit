@@ -40,11 +40,16 @@ fn answers_help_and_version_without_docker() {
 fn an_aborted_run_saves_an_incomplete_report() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("report.html");
-    let (code, _) = whydunit(&["npm", "--report", file.to_str().unwrap()]);
+    let sarif = dir.path().join("report.sarif");
+    let (code, _) = whydunit(&["npm", "--report", file.to_str().unwrap(), "--sarif", sarif.to_str().unwrap()]);
     assert_eq!(code, Some(2));
     let page = std::fs::read_to_string(file).unwrap();
     assert!(page.contains("INCOMPLETE INVESTIGATION") && page.contains("Docker is not running"));
     assert!(!page.contains("No reportable behaviour"));
+    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(sarif).unwrap()).unwrap();
+    assert_eq!(data["version"], "2.1.0");
+    assert_eq!(data["runs"][0]["invocations"][0]["executionSuccessful"], false);
+    assert_eq!(data["runs"][0]["invocations"][0]["toolExecutionNotifications"][0]["level"], "error");
 }
 
 #[test]
@@ -83,6 +88,8 @@ fn baseline_is_checked_before_docker_or_output_files() {
     let alias = dir.path().join(".").join("accepted.json");
     let (code, message) = whydunit(&["npm", "--baseline", file, "--json", alias.to_str().unwrap()]);
     assert_eq!(code, Some(2));
+    assert!(message.contains("separate paths"));
+    let (_, message) = whydunit(&["npm", "--baseline", file, "--sarif", alias.to_str().unwrap()]);
     assert!(message.contains("separate paths"));
     assert_eq!(std::fs::read_to_string(file).unwrap(), valid.to_string());
     assert!(check().1.contains("Docker is not running"));

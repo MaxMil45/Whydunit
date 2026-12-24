@@ -15,7 +15,7 @@ use whydunit::{
     docker::{self, DockerRunner, Package},
     gate::{Outcome, conditions, passes, run_scenario},
     model::{Factor, Factors, Project, RunResult, RunSpec, Runner, Stage},
-    receipt::{RETRY_WARNING, printable, render_comparison, report},
+    receipt::{RETRY_WARNING, printable, render_comparison, report, sarif},
     secrets::Secrets,
     verdict::{Verdict, packages_in, surroundings},
 };
@@ -30,6 +30,7 @@ Options:
   --baseline <file>               compare with an accepted --json result
   --fail-on-findings              exit with 1 for findings or untested cases (only new ones with a baseline)
   --report <file.html>            save a self-contained HTML report
+  --sarif <file>                  save SARIF 2.1.0 for code scanning
   --json <file>                   save the full result
   --log <file>                    save the raw evidence of every experiment
   --help, --version";
@@ -80,6 +81,7 @@ struct NpmOptions<'a> {
     folder: Option<&'a str>,
     json: Option<&'a str>,
     report: Option<&'a str>,
+    sarif: Option<&'a str>,
     baseline: Option<&'a str>,
     log: Option<&'a str>,
     fail_on_findings: bool,
@@ -106,6 +108,7 @@ impl<'a> NpmOptions<'a> {
                 "--fail-on-findings" => options.fail_on_findings = true,
                 "--baseline" => options.baseline = Some(value()?),
                 "--report" => options.report = Some(value()?),
+                "--sarif" => options.sarif = Some(value()?),
                 "--json" => options.json = Some(value()?),
                 "--log" => options.log = Some(value()?),
                 _ if arg.starts_with('-') || options.folder.is_some() => return None,
@@ -143,7 +146,7 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
     if let Some(path) = options.baseline {
         paths.insert(fs::canonicalize(path)?);
     }
-    for file in [options.json, options.report, options.log].into_iter().flatten() {
+    for file in [options.json, options.report, options.log, options.sarif].into_iter().flatten() {
         check_writable(file)?;
         if !paths.insert(fs::canonicalize(file)?) {
             bail!("choose separate paths for the baseline and each output file");
@@ -169,6 +172,10 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
             "comparison": comparison,
         });
         save(json, &result)?;
+    }
+    if let Some(file) = options.sarif {
+        let lock = Path::new(options.folder.unwrap_or(".")).join("package-lock.json");
+        save(file, &sarif(&lock, packages, conclusions, failed.as_deref()))?;
     }
     if let Some(file) = options.report {
         fs::write(file, report(packages, conclusions, failed.as_deref(), downloaded, retry.as_deref(), comparison.as_ref()))
