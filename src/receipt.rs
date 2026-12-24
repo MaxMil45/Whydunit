@@ -4,6 +4,7 @@ mod html;
 pub use html::report;
 
 use crate::{
+    baseline::Comparison,
     conclude::Conclusions,
     docker::Package,
     influence::Influence,
@@ -24,8 +25,12 @@ const LIMITS: &str = "This covers one tested setup: Linux, a fake internet, fake
 const GROUP_THRESHOLD: usize = 5;
 
 pub fn render(packages: &[Package], conclusions: &Conclusions) -> String {
+    render_comparison(packages, conclusions, None)
+}
+
+pub fn render_comparison(packages: &[Package], conclusions: &Conclusions, comparison: Option<&Comparison>) -> String {
     let mut text = String::new();
-    write_receipt(&mut text, packages, conclusions).expect("writing to a string cannot fail");
+    write_receipt(&mut text, packages, conclusions, comparison).expect("writing to a string cannot fail");
     text
 }
 
@@ -73,9 +78,31 @@ fn ordered(conclusions: &Conclusions) -> Vec<&Finding> {
     findings
 }
 
-fn write_receipt(text: &mut String, packages: &[Package], conclusions: &Conclusions) -> std::fmt::Result {
+fn changes(comparison: &Comparison) -> Vec<String> {
+    let mut lines = vec![format!("{} new, {} unchanged, {} gone", comparison.new.len(), comparison.unchanged.len(), comparison.gone.len())];
+    if comparison.new_untested {
+        lines.push("NEW untested conditions".into());
+    }
+    for behaviour in &comparison.gone {
+        let (verb, what) = action(behaviour);
+        lines.push(format!("GONE  {verb}  {what}"));
+    }
+    lines.extend(comparison.versions.iter().map(|v| format!("Version change  {v}")));
+    lines
+}
+
+fn write_receipt(text: &mut String, packages: &[Package], conclusions: &Conclusions, comparison: Option<&Comparison>) -> std::fmt::Result {
     writeln!(text, "{}\n", summary(packages, conclusions))?;
-    let entries = group_findings(ordered(conclusions));
+    let entries = if let Some(diff) = comparison {
+        for line in changes(diff) {
+            writeln!(text, "{}", printable(&line))?;
+        }
+        writeln!(text)?;
+        // A folder can contain both new and unchanged files.
+        ordered(conclusions).into_iter().map(|finding| Entry { finding, group: None, count: 1 }).collect()
+    } else {
+        group_findings(ordered(conclusions))
+    };
     let mut named = BTreeSet::new();
     let mut unexplained = 0;
     for entry in entries {
@@ -89,6 +116,9 @@ fn write_receipt(text: &mut String, packages: &[Package], conclusions: &Conclusi
                 writeln!(text, "WITHOUT A PROVEN CAUSE\n")?;
             }
             unexplained += entry.count;
+        }
+        if let Some(diff) = comparison {
+            write!(text, "[{}] ", diff.label(&entry.finding.behaviour))?;
         }
         if what.len() >= 45 {
             writeln!(text, "{verb:<10}{what}  {verdict}")?;

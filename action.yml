@@ -1,0 +1,73 @@
+name: Whydunit
+description: Investigate npm install scripts in Docker and save the evidence
+inputs:
+  folder:
+    description: Folder containing package.json and package-lock.json
+    default: '.'
+  baseline:
+    description: Accepted Whydunit JSON file, relative to the workspace
+    default: ''
+  allow-downloads-from:
+    description: Comma-separated hosts approved for real downloads during install
+    default: ''
+  fail-on-findings:
+    description: Fail for findings or untested cases, only new ones with a baseline
+    default: 'true'
+outputs:
+  html:
+    description: Path to the standalone HTML report
+    value: ${{ steps.check.outputs.html }}
+  json:
+    description: Path to the full JSON result
+    value: ${{ steps.check.outputs.json }}
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      env:
+        FOLDER: ${{ inputs.folder }}
+        BASELINE: ${{ inputs.baseline }}
+        HOSTS: ${{ inputs.allow-downloads-from }}
+        FAIL: ${{ inputs.fail-on-findings }}
+      run: |
+        set -euo pipefail
+        out=$(mktemp -d "$RUNNER_TEMP/whydunit.XXXXXXXX")
+        echo "html=$out/report.html" >> "$GITHUB_OUTPUT"
+        echo "json=$out/result.json" >> "$GITHUB_OUTPUT"
+        if [[ -z "$FOLDER" || "$FOLDER" == -* || "$BASELINE" == -* || "$HOSTS" == -* ]]; then
+          echo "Use a folder and input values that do not start with a dash." >&2
+          exit 2
+        fi
+        args=(npm "$FOLDER" --report "$out/report.html" --json "$out/result.json")
+        if [[ -n "$BASELINE" ]]; then args+=(--baseline "$BASELINE"); fi
+        if [[ -n "$HOSTS" ]]; then args+=(--allow-downloads-from "$HOSTS"); fi
+        case "$FAIL" in
+          true) args+=(--fail-on-findings) ;;
+          false) ;;
+          *) echo "fail-on-findings must be true or false" >&2; exit 2 ;;
+        esac
+
+        # Build from the action directory so Cargo ignores the project's .cargo/config.
+        (cd "$GITHUB_ACTION_PATH" && cargo build --locked --release --target-dir "$out/build")
+
+        # Keep package output visible without treating it as runner commands.
+        token=$(python3 -c 'import uuid; print(uuid.uuid4())')
+        echo "::stop-commands::$token"
+        status=0
+        "$out/build/release/whydunit" "${args[@]}" | tee "$out/receipt" || status=$?
+        echo "::$token::"
+
+        python3 - "$out/receipt" "$status" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+        import html, sys
+        print("## Whydunit")
+        if sys.argv[2] not in ("0", "1"):
+            print("Investigation failed. See the job log for details.")
+        with open(sys.argv[1], encoding="utf-8") as receipt:
+            text = receipt.read(80000)
+            if receipt.read(1):
+                text += "\nSee the HTML report for the remaining findings."
+        # Keep even blank lines and Markdown fences inside a single HTML block.
+        print("<pre>" + html.escape(text).replace("\n", "&#10;") + "</pre>")
+        PY
+        exit "$status"

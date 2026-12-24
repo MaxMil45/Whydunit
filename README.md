@@ -39,7 +39,8 @@ container. Your source code, `.env` and `.npmrc` are not.
 |---|---|
 | `--allow-downloads` | Fetches the public files an install asks for once, then replays them offline |
 | `--allow-downloads-from <hosts>` | The same, but only from these hosts, such as `github.com,cdn.example.com` |
-| `--fail-on-findings` | Exits with 1 if anything reportable was seen, or could not be tested, for use in CI |
+| `--baseline <file>` | Compares this run with an accepted JSON result |
+| `--fail-on-findings` | Exits with 1 for findings or untested cases, only new ones with a baseline |
 | `--report <file.html>` | Saves a self-contained report you can share or print |
 | `--json <file>` | Saves the full result |
 | `--log <file>` | Saves the raw evidence of every experiment |
@@ -51,6 +52,53 @@ fake secret, and prints each address before it is fetched. Nothing is downloaded
 If an offline install fails, check the suggested hosts before retrying. If the command shows
 `<hosts>`, fill in only hosts you have verified. An incomplete report keeps whatever evidence was
 available. Review package names, file paths and download URLs before sharing it.
+
+## Use in CI
+
+Run `whydunit npm . --json whydunit-baseline.json`, review the findings and commit the file
+if you accept them. Then run `whydunit npm . --baseline whydunit-baseline.json --fail-on-findings`.
+Use a separate file for the new result. A missing, invalid, aborted or different-version baseline
+exits with 2 before Docker starts. A finished run can explicitly record an untested date and
+username. Only a new or different gap fails the comparison.
+
+The reports mark findings **new**, **unchanged** or **gone**. A different cause, condition,
+verdict or secret result counts as new, including a change for just one cause of a shared contact.
+A secret test that now shows no effect and intermittent activity seen less often do not fail
+the check. Version changes are shown separately. The same behaviour at the same install
+path stays accepted across updates so routine version bumps don't need new approvals.
+
+On GitHub, save this as `.github/workflows/whydunit.yml`. The action builds the CLI on Linux,
+writes a job summary and returns paths to both reports. Omit `baseline` to check everything.
+Downloads during install stay offline unless you set `allow-downloads-from` to approved hosts.
+Review changes to the baseline as carefully as changes to the workflow. Pin the action to a
+reviewed commit for production use.
+
+```yaml
+name: Whydunit
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: MaxMil45/Whydunit@main
+        id: check
+        with:
+          folder: .
+          baseline: whydunit-baseline.json
+          fail-on-findings: 'true'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: whydunit
+          path: |
+            ${{ steps.check.outputs.html }}
+            ${{ steps.check.outputs.json }}
+```
 
 ## How it works
 

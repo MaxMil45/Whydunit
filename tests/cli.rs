@@ -46,3 +46,44 @@ fn an_aborted_run_saves_an_incomplete_report() {
     assert!(page.contains("INCOMPLETE INVESTIGATION") && page.contains("Docker is not running"));
     assert!(!page.contains("No reportable behaviour"));
 }
+
+#[test]
+fn baseline_is_checked_before_docker_or_output_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("accepted.json");
+    let file = path.to_str().unwrap();
+    let output = dir.path().join("report.html");
+    let check = || whydunit(&["npm", "--baseline", file, "--report", output.to_str().unwrap()]);
+    let invalid = || {
+        let (code, message) = check();
+        assert_eq!(code, Some(2));
+        assert!(message.contains("baseline") && !message.contains("Docker"), "{message}");
+        assert!(!output.exists());
+    };
+    invalid();
+    std::fs::write(file, "{").unwrap();
+    invalid();
+    let valid = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"), "error": null, "downloads": [], "packages": [], "findings": [],
+        "influence": {}, "by_cause": {}, "untested": null, "depends_on": {}
+    });
+    for key in valid.as_object().unwrap().keys() {
+        let mut value = valid.clone();
+        value.as_object_mut().unwrap().remove(key);
+        std::fs::write(file, value.to_string()).unwrap();
+        invalid();
+    }
+    for (key, bad) in [("version", "0.0.0"), ("error", "aborted"), ("packages", "wrong type")] {
+        let mut value = valid.clone();
+        value[key] = bad.into();
+        std::fs::write(file, value.to_string()).unwrap();
+        invalid();
+    }
+    std::fs::write(file, valid.to_string()).unwrap();
+    let alias = dir.path().join(".").join("accepted.json");
+    let (code, message) = whydunit(&["npm", "--baseline", file, "--json", alias.to_str().unwrap()]);
+    assert_eq!(code, Some(2));
+    assert!(message.contains("separate paths"));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), valid.to_string());
+    assert!(check().1.contains("Docker is not running"));
+}

@@ -6,10 +6,10 @@ use crate::{
     secrets::Secrets,
     verdict::{REPEATS, run_all},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Influence {
     /// What was sent depends on the secrets. Names those that were found inside it.
     Influences { found: BTreeSet<String> },

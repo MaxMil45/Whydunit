@@ -12,6 +12,7 @@ pub fn report(
     error: Option<&str>,
     downloads: &BTreeSet<String>,
     retry: Option<&str>,
+    comparison: Option<&Comparison>,
 ) -> String {
     let mut page = String::from(include_str!("header.html"));
     if error.is_some() || conclusions.untested.is_some() {
@@ -21,6 +22,13 @@ pub fn report(
         page.push_str("<h1>The investigation stopped before it could establish a cause.</h1>");
     } else {
         write!(page, "<h1>{}</h1>", summary(packages, conclusions)).unwrap();
+    }
+    if let Some(diff) = comparison {
+        page.push_str("<h2>Since the baseline</h2><ul>");
+        for line in changes(diff) {
+            write!(page, "<li>{}</li>", escape(&line)).unwrap();
+        }
+        page.push_str("</ul>");
     }
     let mut previous = None;
     for finding in ordered(conclusions) {
@@ -32,8 +40,9 @@ pub fn report(
         }
         let (verb, what) = action(&finding.behaviour);
         let badge = status(finding);
+        let label = comparison.map_or(String::new(), |diff| format!(" &middot; {}", diff.label(&finding.behaviour)));
         let class = if secret_contact(finding, conclusions) { "alert" } else if proven { "proven" } else { "" };
-        write!(page, "<article class=\"{class}\"><div>{verb} &middot; {badge}</div><h3><bdi>{}</bdi></h3><dl>", escape(what)).unwrap();
+        write!(page, "<article class=\"{class}\"><div>{verb} &middot; {badge}{label}</div><h3><bdi>{}</bdi></h3><dl>", escape(what)).unwrap();
         let rows = details(finding, packages, conclusions);
         for (label, value) in &rows {
             if !label.is_empty() {
@@ -89,7 +98,7 @@ mod tests {
             ..Default::default()
         };
         let downloads = BTreeSet::from([format!("https://x.test/{attack}")]);
-        let page = report(&packages, &conclusions, Some(attack), &downloads, Some(attack));
+        let page = report(&packages, &conclusions, Some(attack), &downloads, Some(attack), None);
         assert!(page.contains("INCOMPLETE INVESTIGATION"));
         assert_eq!(page.matches(r"&lt;script&gt;&quot;&amp;&#39;\u{1b}\n\u{202e}\u{2066}").count(), 9);
         assert!(!page.contains(['\u{1b}', '\u{202e}', '\u{2066}']));
@@ -109,7 +118,7 @@ mod tests {
         conclusions.findings[0].verdict = Verdict::Intermittent { seen: 2 };
         conclusions.influence.insert("secret.test".into(), Influence::Influences { found: BTreeSet::new() });
         let packages = [Package { name: "p".into(), location: "p".into(), version: "1".into() }];
-        let page = report(&packages, &conclusions, None, &BTreeSet::new(), None);
+        let page = report(&packages, &conclusions, None, &BTreeSet::new(), None, None);
         assert_eq!(page.matches("<article").count(), 5);
         for text in [page, render(&packages, &conclusions)] {
             let order = ["secret.test", "other.test", "/credentials", "/file", "without a proven cause", "unknown.test"];

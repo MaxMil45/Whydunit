@@ -8,7 +8,7 @@ use crate::{
     secrets::Secrets,
 };
 use anyhow::bail;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -23,7 +23,7 @@ const MAX_PARALLEL: usize = 4;
 /// Reasons stay readable even in a project with many packages.
 const MAX_NAMED: usize = 3;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verdict {
     Proven { causes: Vec<Factors> },
     /// Seen in this many of the five baseline runs.
@@ -31,7 +31,7 @@ pub enum Verdict {
     Inconclusive { reason: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     pub behaviour: Behaviour,
     pub verdict: Verdict,
