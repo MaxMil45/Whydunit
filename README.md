@@ -81,6 +81,8 @@ The [first attempt failed](docs/phase-0-results.md) with three false accusations
 [results on real projects](docs/phase-1-results.md) are recorded too. The author wrote both the
 engine and the planted cases, so treat the scores as a regression test, not independent proof.
 
+In [64 ordinary npm projects](docs/ordinary-installs.md), requiring a proven cause removed one of 11 trace alarms on the 50 completed comparisons.
+
 ## Limits
 
 - **It never says a package is safe.** It reports what happened under the conditions it tested.

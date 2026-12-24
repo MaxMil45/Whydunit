@@ -11,7 +11,9 @@ The paper does not give a complete trace-to-alarm rule.
 
 The public Figshare record from §8 (31869370, v6) lists four files all named
 `NPMStudy.zip`, no separate benign list and null licence fields in the API.
-We didn't download any of those archives. This experiment uses independent inputs.
+The [DataCite record for v6](https://api.datacite.org/dois/10.6084/m9.figshare.31869370.v6)
+does specify CC BY 4.0. The obstacle is the mixed collection. We didn't download
+any archives or use packages from a malware dataset.
 
 Take the first 64 names in [npm-high-impact download order](https://github.com/wooorm/npm-high-impact/blob/caacc114e0b10c566f458bd34812f8a45da8d5db/lib/top-download.js)
 also in [Bun 1.2.4's default trusted dependencies](https://github.com/oven-sh/bun/blob/fd9a5ea668e9ffce5fd5f25a7cfd2d45f0eaa85b/src/install/default-trusted-dependencies.txt).
@@ -24,7 +26,8 @@ sample of third-party code, neither a random draw nor independently verified gro
 
 Each unit is a fresh project with that one direct dependency, including its whole
 resolved tree. Resolve up to the same cutoff with scripts off. Require registry
-tarballs and check the locked versions against OSV for malware before fetching.
+tarballs with integrity metadata and check locked versions for OSV `MAL-` IDs
+before fetching them for the experiment.
 Stop on suspect packages. Popularity, age and this screen cannot guarantee safety.
 Only run dependency scripts in Whydunit's offline containers. No real download replay.
 
@@ -57,3 +60,37 @@ Measure the standalone trace and full conclusion separately on the same fetched
 image. Record wall seconds, counts by stage and setup separately. Limit each project
 to 60 seconds for resolution/screening and 270 seconds for fetch and experiments,
 plus shutdown. Costs include unsuccessful attempts where measurable.
+
+## Repeating the measurement
+
+The [sample and rules](https://github.com/MaxMil45/Whydunit/commit/77e075774c62ab10e78563adf22c04b23d89c8a3)
+precede the [measurement code](https://github.com/MaxMil45/Whydunit/commit/f6745f20b7d06ad5b6f71597c2d57719fd42f403).
+In GitHub Actions choose **Test → Run workflow**, select this revision's branch
+and check **Measure the fixed npm sample**. Alternatively, from a checkout with
+GitHub CLI access, specify a branch containing this study. After merge, run the following commands.
+
+```sh
+gh workflow run test.yml --ref main -f installs=true
+# After all eight jobs have finished, substitute the new run ID.
+gh run download RUN_ID --pattern 'installs-*' --dir runs/installs
+python3 docs/installs/summarize.py runs/installs/*/part-*.jsonl
+```
+
+Run `python3 docs/installs/summarize.py` without arguments to check the published
+data without installing packages. The workflow uses eight Linux x64 runners.
+Each builds the Rust example and warms the container image once. [run.py](run.py)
+then processes every eighth project in order, making a fresh lock with the runner's
+npm (11.21.3 on the measured run). Only the [Rust example](../../examples/installs.rs) calls the container engine.
+The extra trace runs first and may warm caches. Whydunit runs up to four experiments
+at once. An experiment is one runner call, including any internal Docker retries.
+
+Each line records the project, zero-based index, outcome and wall times in milliseconds.
+The lock digest detects resolution drift. `scripts` lists installed script locations
+and versions. The registry, OSV, npm resolver and runner can change, so a repeat
+need not resolve the same tree or take the same time. The data omits payloads,
+secrets and full paths of events. `trace` counts distinct reportable events by type.
+`findings` counts the engine's findings by type and verdict. `contacts` pairs each
+contact's verdict with its secret result before counting. A project can have several
+different outcomes. `runs` gives the experiment counts by stage for the investigation
+alone. Missing fields mean the step didn't produce a record. `total_ms` includes
+setup, fetch, both arms and teardown, excluding the shared build and warmup.
