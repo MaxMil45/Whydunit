@@ -31,6 +31,8 @@ pub struct Comparison {
     pub changed: BTreeSet<Behaviour>,
     pub resolved: BTreeSet<Behaviour>,
     pub versions: Vec<String>,
+    /// Keyed by install path so consumers never have to parse the display strings.
+    pub previous_versions: BTreeMap<String, String>,
     pub new_untested: bool,
 }
 
@@ -129,6 +131,7 @@ impl Baseline {
         let versions: BTreeMap<_, _> = self.packages.iter().map(|p| (&p.location, &p.version)).collect();
         for p in packages {
             if let Some(&before) = versions.get(&p.location) && before != &p.version {
+                result.previous_versions.insert(p.location.clone(), before.clone());
                 result.versions.push(format!("{}: {before} -> {}", p.location, p.version));
             }
         }
@@ -211,6 +214,7 @@ mod tests {
         let diff = baseline.compare(&packages, &current);
         assert!(!diff.fails());
         assert_eq!(diff.unchanged.len(), 1);
+        assert_eq!(diff.previous_versions["tool"], "1");
         let page = crate::receipt::report(&packages, &current, None, &BTreeSet::new(), None, Some(&diff));
         assert!(page.contains("UNCHANGED") && page.contains(r"1 -&gt; 2&lt;script&gt;\u{202e}"));
         current.findings.clear();

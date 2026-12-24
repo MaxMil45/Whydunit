@@ -2,6 +2,8 @@
 
 mod html;
 pub use html::report;
+mod sarif;
+pub use sarif::sarif;
 
 use crate::{
     baseline::Comparison,

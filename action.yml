@@ -13,10 +13,16 @@ inputs:
   fail-on-findings:
     description: Fail for findings or untested cases, only new ones with a baseline
     default: 'true'
+  comment:
+    description: Keep one summary comment on pull requests (requires pull-requests write)
+    default: 'false'
 outputs:
   html:
     description: Path to the standalone HTML report
     value: ${{ steps.check.outputs.html }}
+  sarif:
+    description: Path to the SARIF 2.1.0 report
+    value: ${{ steps.check.outputs.sarif }}
   json:
     description: Path to the full JSON result
     value: ${{ steps.check.outputs.json }}
@@ -34,12 +40,13 @@ runs:
         set -euo pipefail
         out=$(mktemp -d "$RUNNER_TEMP/whydunit.XXXXXXXX")
         echo "html=$out/report.html" >> "$GITHUB_OUTPUT"
+        echo "sarif=$out/report.sarif" >> "$GITHUB_OUTPUT"
         echo "json=$out/result.json" >> "$GITHUB_OUTPUT"
         if [[ -z "$FOLDER" || "$FOLDER" == -* || "$BASELINE" == -* || "$HOSTS" == -* ]]; then
           echo "Use a folder and input values that do not start with a dash." >&2
           exit 2
         fi
-        args=(npm "$FOLDER" --report "$out/report.html" --json "$out/result.json")
+        args=(npm "$FOLDER" --report "$out/report.html" --json "$out/result.json" --sarif "$out/report.sarif")
         if [[ -n "$BASELINE" ]]; then args+=(--baseline "$BASELINE"); fi
         if [[ -n "$HOSTS" ]]; then args+=(--allow-downloads-from "$HOSTS"); fi
         case "$FAIL" in
@@ -52,22 +59,22 @@ runs:
         (cd "$GITHUB_ACTION_PATH" && cargo build --locked --release --target-dir "$out/build")
 
         # Keep package output visible without treating it as runner commands.
-        token=$(python3 -c 'import uuid; print(uuid.uuid4())')
+        token=$(python3 -I -c 'import uuid; print(uuid.uuid4())')
         echo "::stop-commands::$token"
         status=0
         "$out/build/release/whydunit" "${args[@]}" | tee "$out/receipt" || status=$?
         echo "::$token::"
 
-        python3 - "$out/receipt" "$status" >> "$GITHUB_STEP_SUMMARY" <<'PY'
-        import html, sys
-        print("## Whydunit")
-        if sys.argv[2] not in ("0", "1"):
-            print("Investigation failed. See the job log for details.")
-        with open(sys.argv[1], encoding="utf-8") as receipt:
-            text = receipt.read(80000)
-            if receipt.read(1):
-                text += "\nSee the HTML report for the remaining findings."
-        # Keep even blank lines and Markdown fences inside a single HTML block.
-        print("<pre>" + html.escape(text).replace("\n", "&#10;") + "</pre>")
-        PY
+        python3 -I "$GITHUB_ACTION_PATH/.github/summary.py" "$out" "$status"
         exit "$status"
+
+    - name: Update the Whydunit pull request comment
+      if: ${{ !cancelled() && inputs.comment == 'true' && github.event_name == 'pull_request' && steps.check.outputs.summary != '' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        SUMMARY: ${{ steps.check.outputs.summary }}
+        ACTIVE: ${{ steps.check.outputs.active }}
+      run: |
+        python3 -I "$GITHUB_ACTION_PATH/.github/comment.py" || echo "::warning::Whydunit could not update the pull request comment."

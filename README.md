@@ -42,6 +42,7 @@ container. Your source code, `.env` and `.npmrc` are not.
 | `--baseline <file>` | Compares this run with an accepted JSON result |
 | `--fail-on-findings` | Exits with 1 for findings or untested cases, only new ones with a baseline |
 | `--report <file.html>` | Saves a self-contained report you can share or print |
+| `--sarif <file>` | Saves SARIF 2.1.0 for code scanning |
 | `--json <file>` | Saves the full result |
 | `--log <file>` | Saves the raw evidence of every experiment |
 
@@ -68,7 +69,10 @@ the check. Version changes are shown separately. The same behaviour at the same 
 path stays accepted across updates so routine version bumps don't need new approvals.
 
 On GitHub, save this as `.github/workflows/whydunit.yml`. The action builds the CLI on Linux,
-writes a job summary and returns paths to both reports. Omit `baseline` to check everything.
+writes a job summary and returns HTML, JSON and SARIF paths. With a baseline, the summary
+lists new, changed and gone findings first. When a cause changed version at the same
+install path, the summary shows both versions. The timing alone cannot explain the change.
+Omit `baseline` to check everything.
 Downloads during install stay offline unless you set `allow-downloads-from` to approved hosts.
 Review changes to the baseline as carefully as changes to the workflow. Pin the action to a
 reviewed commit for production use.
@@ -76,6 +80,8 @@ reviewed commit for production use.
 ```yaml
 name: Whydunit
 on: pull_request
+concurrency:
+  group: whydunit-${{ github.event.pull_request.number }}
 permissions:
   contents: read
 jobs:
@@ -99,6 +105,37 @@ jobs:
             ${{ steps.check.outputs.html }}
             ${{ steps.check.outputs.json }}
 ```
+
+### Optional pull request comment
+
+Set `comment: 'true'` under `with` and add `pull-requests: write` alongside `contents: read`
+in the job or workflow permissions. Keep the concurrency group above so two runs cannot
+create the first comment at the same time. Use one commenting job per pull request.
+The action updates its own comment with the job summary, including when findings go away.
+It only starts a comment for new or changed findings or a new gap in testing.
+
+Comments are off by default. Only the comment step receives the GitHub token.
+[Fork pull requests get a read-only token](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflows-in-forked-repositories).
+A refused comment gives a warning and leaves the investigation result alone.
+
+### Optional code scanning
+
+The action writes SARIF locally. To [upload it to GitHub code scanning](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file),
+add `security-events: write` to the permissions and this step after `check` in a repository
+with code scanning enabled.
+
+```yaml
+- uses: github/codeql-action/upload-sarif@v4
+  if: ${{ !cancelled() && steps.check.outputs.sarif != '' }}
+  with:
+    sarif_file: ${{ steps.check.outputs.sarif }}
+    category: whydunit
+```
+
+The report includes all current findings. Alerts point to the cause in `package-lock.json`
+when the entry is known. A proven contact affected by fake secrets gets the highest
+priority. Levels guide review and do not establish intent. An aborted investigation or
+untested conditions mark the SARIF invocation unsuccessful.
 
 ## How it works
 
