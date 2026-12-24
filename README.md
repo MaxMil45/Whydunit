@@ -39,7 +39,7 @@ container. Your source code, `.env` and `.npmrc` are not.
 |---|---|
 | `--allow-downloads` | Fetches the public files an install asks for once, then replays them offline |
 | `--allow-downloads-from <hosts>` | The same, but only from these hosts, such as `github.com,cdn.example.com` |
-| `--fail-on-findings` | Exits with 1 if anything reportable was seen, for use in CI |
+| `--fail-on-findings` | Exits with 1 if anything reportable was seen, or could not be tested, for use in CI |
 | `--json <file>` | Saves the full result |
 | `--log <file>` | Saves the raw evidence of every experiment |
 
@@ -56,6 +56,9 @@ fake secret, and prints each address before it is fetched. Nothing is downloaded
    The evidence is kept where the install scripts cannot reach it.
 4. **Search** for the smallest set of packages and conditions that still shows a behaviour,
    using delta debugging.
+   The conditions are `CI`, the date and the username. Every project is run as a build server, as it is,
+   and as another person (`alex`) five years from now. If that last one differs, the date and the
+   username are tried apart to see which one matters.
 5. **Confirm** with fresh runs: present 5 out of 5 times with the cause, and 0 out of 5 without.
    Anything less is reported as inconclusive, with no package named.
 
@@ -71,7 +74,8 @@ thing, innocent bystanders, and installs that break when a package is removed.
 
 The [first attempt failed](docs/phase-0-results.md) with three false accusations. Later,
 [six scenarios written to break it](docs/adversarial-round-1.md) found four more faults, and a
-[full audit](docs/adversarial-round-2.md) found many more. All 47 scenarios now get the right answer. The
+[full audit](docs/adversarial-round-2.md) found many more, until all 47 scenarios got the right answer.
+[Five more](docs/date-and-username.md) cover the date and username. The
 [results on real projects](docs/phase-1-results.md) are recorded too. The author wrote both the
 engine and the planted cases, so treat the scores as a regression test, not independent proof.
 
@@ -79,7 +83,10 @@ engine and the planted cases, so treat the scores as a regression test, not inde
 
 - **It never says a package is safe.** It reports what happened under the conditions it tested.
 - Linux behaviour only. A package may act differently on Windows or macOS.
-- `CI` is the only condition it varies so far.
+- It tries only two dates, today and five years ahead, and two usernames, `node` and `alex`. Code that
+  waits for one particular day, for a later date, or for someone else's name is still missed. So is
+  code that needs a mix that was not tried, such as `CI` set and a later date.
+  [What else is missed](docs/date-and-username.md#what-is-still-missed).
 - Code can detect that it is being watched and behave itself.
 - Only the install scripts of dependencies are run. The project's own scripts, and code that runs when
   a package is imported, are not.
