@@ -1,0 +1,271 @@
+//! Compare the evidence behind a finding, before grouping it for display.
+
+use crate::{
+    conclude::Conclusions,
+    docker::Package,
+    influence::Influence,
+    model::{Behaviour, Factor},
+    verdict::{Finding, REPEATS, Verdict},
+};
+use anyhow::{Context, ensure};
+use serde::{Deserialize, Serialize};
+use std::{collections::{BTreeMap, BTreeSet}, fs};
+
+#[derive(Deserialize)]
+pub struct Baseline {
+    version: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    error: Option<String>,
+    packages: Vec<Package>,
+    #[serde(rename = "downloads")]
+    _downloads: BTreeSet<String>,
+    #[serde(flatten)]
+    conclusions: Conclusions,
+}
+
+#[derive(Default, Serialize)]
+pub struct Comparison {
+    pub new: BTreeSet<Behaviour>,
+    pub unchanged: BTreeSet<Behaviour>,
+    pub gone: BTreeSet<Behaviour>,
+    pub changed: BTreeSet<Behaviour>,
+    pub resolved: BTreeSet<Behaviour>,
+    pub versions: Vec<String>,
+    pub new_untested: bool,
+}
+
+impl Comparison {
+    pub fn fails(&self) -> bool {
+        !self.new.is_empty() || self.new_untested
+    }
+
+    pub fn label(&self, behaviour: &Behaviour) -> &'static str {
+        if self.resolved.contains(behaviour) {
+            "UNCHANGED contact (secret test now shows no effect)"
+        } else if self.changed.contains(behaviour) {
+            "NEW (changed)"
+        } else if self.new.contains(behaviour) {
+            "NEW"
+        } else {
+            "UNCHANGED"
+        }
+    }
+}
+
+impl Baseline {
+    pub fn read(path: &str) -> anyhow::Result<Self> {
+        let contents = fs::read(path).with_context(|| format!("could not read baseline {path}"))?;
+        let saved: Self = serde_json::from_slice(&contents).context("invalid baseline JSON")?;
+        ensure!(saved.version == env!("CARGO_PKG_VERSION"), "baseline version must be {}", env!("CARGO_PKG_VERSION"));
+        ensure!(saved.error.is_none(), "baseline investigation did not finish");
+        saved.validate()?;
+        Ok(saved)
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        let packages: BTreeSet<_> = self.packages.iter().map(|p| &p.location).collect();
+        ensure!(packages.len() == self.packages.len(), "duplicate package in baseline");
+        let c = &self.conclusions;
+        ensure!(!packages.is_empty() || (c.findings.is_empty() && c.untested.is_none()), "baseline has no packages to test");
+        let mut seen = BTreeSet::new();
+        let mut contacts = BTreeSet::new();
+        for finding in &c.findings {
+            ensure!(seen.insert(&finding.behaviour), "duplicate finding in baseline");
+            if let Behaviour::Connect(host) = &finding.behaviour {
+                contacts.insert(host);
+            }
+            match &finding.verdict {
+                Verdict::Proven { causes } => {
+                    ensure!(!causes.is_empty(), "missing cause in baseline");
+                    for cause in causes {
+                        ensure!(cause.iter().any(|f| matches!(f, Factor::Package(_))), "missing package in baseline cause");
+                        for factor in cause {
+                            if let Factor::Package(p) = factor {
+                                ensure!(packages.contains(p), "unknown package in baseline cause");
+                            }
+                        }
+                    }
+                    if let Behaviour::Connect(host) = &finding.behaviour && c.influence.contains_key(host) && causes.len() > 1 {
+                        let each = c.by_cause.get(host).context("missing per-cause secret results in baseline")?;
+                        ensure!(each.len() == causes.len() && causes.iter().all(|cause| each.iter().any(|e| &e.cause == cause)),
+                            "wrong per-cause secret results in baseline");
+                    }
+                }
+                Verdict::Intermittent { seen } => ensure!((1..REPEATS).contains(&usize::from(*seen)), "invalid run count in baseline"),
+                Verdict::Inconclusive { reason } => ensure!(!reason.is_empty(), "missing reason in baseline"),
+            }
+        }
+        ensure!(c.influence.keys().all(|h| contacts.contains(h))
+            && c.by_cause.keys().chain(c.depends_on.keys()).all(|h| c.influence.contains_key(h)),
+            "unmatched secret result in baseline");
+        Ok(())
+    }
+
+    pub fn compare(&self, packages: &[Package], current: &Conclusions) -> Comparison {
+        let old = &self.conclusions;
+        let mut previous: BTreeMap<_, _> = old.findings.iter().map(|f| (&f.behaviour, f)).collect();
+        let mut result = Comparison {
+            new_untested: current.untested.is_some() && current.untested != old.untested,
+            ..Default::default()
+        };
+        for finding in &current.findings {
+            let key = &finding.behaviour;
+            if let Some(before) = previous.remove(key) {
+                if same_cause(before, finding) {
+                    let change = secret_change(key, old, current);
+                    if change != SecretChange::Review {
+                        if change == SecretChange::Resolved {
+                            result.resolved.insert(key.clone());
+                        }
+                        result.unchanged.insert(key.clone());
+                        continue;
+                    }
+                }
+                result.changed.insert(key.clone());
+            }
+            result.new.insert(key.clone());
+        }
+        result.gone.extend(previous.into_keys().cloned());
+        let versions: BTreeMap<_, _> = self.packages.iter().map(|p| (&p.location, &p.version)).collect();
+        for p in packages {
+            if let Some(&before) = versions.get(&p.location) && before != &p.version {
+                result.versions.push(format!("{}: {before} -> {}", p.location, p.version));
+            }
+        }
+        result
+    }
+}
+
+fn same_cause(before: &Finding, now: &Finding) -> bool {
+    let verdict = match (&before.verdict, &now.verdict) {
+        (Verdict::Proven { causes: a }, Verdict::Proven { causes: b }) => a.len() == b.len() && a.iter().all(|cause| b.contains(cause)),
+        (Verdict::Intermittent { seen: a }, Verdict::Intermittent { seen: b }) => b <= a,
+        _ => before.verdict == now.verdict,
+    };
+    verdict && before.rewritten == now.rewritten
+}
+
+#[derive(PartialEq)]
+enum SecretChange {
+    Same,
+    Resolved,
+    Review,
+}
+
+fn secret_change(key: &Behaviour, old: &Conclusions, current: &Conclusions) -> SecretChange {
+    let Behaviour::Connect(host) = key else { return SecretChange::Same };
+    let each = |c: &Conclusions| -> BTreeMap<_, Influence> {
+        c.by_cause.get(host).into_iter().flatten().map(|one| (one.cause.clone(), one.influence.clone())).collect()
+    };
+    let now = each(current);
+    if old.influence.get(host) == current.influence.get(host)
+        && old.depends_on.get(host) == current.depends_on.get(host)
+        && each(old) == now
+    {
+        SecretChange::Same
+    } else if current.influence.get(host) == Some(&Influence::NotObserved)
+        && now.values().all(|i| *i == Influence::NotObserved)
+        && !current.depends_on.contains_key(host)
+    {
+        SecretChange::Resolved
+    } else {
+        SecretChange::Review
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn example() -> Baseline {
+        serde_json::from_value(json!({
+            "version": env!("CARGO_PKG_VERSION"), "error": null, "downloads": [],
+            "packages": [{"location": "tool", "name": "tool", "version": "1"}],
+            "findings": [{"behaviour": {"Connect": "x.test"}, "rewritten": [],
+                          "verdict": {"Proven": {"causes": [[{"Package": "tool"}]]}}}],
+            "influence": {"x.test": "NotObserved"}, "by_cause": {}, "untested": null, "depends_on": {}
+        })).unwrap()
+    }
+
+    #[test]
+    fn baseline_rejects_inconsistent_evidence() {
+        let mut saved = example();
+        saved.validate().unwrap();
+        saved.packages[0].location = "wrong".into();
+        assert!(saved.validate().is_err());
+        let mut saved = example();
+        saved.conclusions.findings.push(saved.conclusions.findings[0].clone());
+        assert!(saved.validate().is_err());
+        let mut saved = example();
+        saved.conclusions.findings.clear();
+        assert!(saved.validate().is_err());
+    }
+
+    #[test]
+    fn baseline_labels_additions_removals_and_version_changes() {
+        let baseline = example();
+        let mut packages = baseline.packages.clone();
+        packages[0].version = "2<script>\u{202e}".into();
+        let mut current = baseline.conclusions.clone();
+        let diff = baseline.compare(&packages, &current);
+        assert!(!diff.fails());
+        assert_eq!(diff.unchanged.len(), 1);
+        let page = crate::receipt::report(&packages, &current, None, &BTreeSet::new(), None, Some(&diff));
+        assert!(page.contains("UNCHANGED") && page.contains(r"1 -&gt; 2&lt;script&gt;\u{202e}"));
+        current.findings.clear();
+        current.influence.clear();
+        let diff = baseline.compare(&packages, &current);
+        assert!(!diff.fails() && diff.gone.len() == 1);
+        current.findings.push(Finding {
+            behaviour: Behaviour::Read("/home/node/.npmrc".into()), verdict: Verdict::Intermittent { seen: 2 }, rewritten: BTreeSet::new(),
+        });
+        let diff = baseline.compare(&packages, &current);
+        assert!(diff.fails());
+        let text = crate::receipt::render_comparison(&packages, &current, Some(&diff));
+        assert!(text.contains("[NEW] READS") && text.contains("GONE  CONTACTS  x.test"));
+        assert!(text.contains(r"1 -> 2<script>\u{202e}"));
+    }
+
+    #[test]
+    fn baseline_tracks_causes_conditions_secret_results_and_coverage() {
+        let mut baseline = example();
+        let accepted = &baseline.conclusions;
+        for factor in [Factor::Later, Factor::EnvUnset("CI".into()), Factor::Package("other".into())] {
+            let mut current = accepted.clone();
+            let Verdict::Proven { causes } = &mut current.findings[0].verdict else { panic!() };
+            causes[0].insert(factor);
+            assert!(baseline.compare(&[], &current).fails());
+        }
+        let mut changed = accepted.clone();
+        changed.influence.clear();
+        assert!(baseline.compare(&[], &changed).fails());
+        changed.influence.insert("x.test".into(), Influence::Influences { found: BTreeSet::new() });
+        assert!(baseline.compare(&[], &changed).fails());
+        let clean = accepted.clone();
+        baseline.conclusions = changed.clone();
+        assert!(!baseline.compare(&[], &clean).fails());
+        changed.depends_on.insert("x.test".into(), BTreeSet::from(["NPM_TOKEN".into()]));
+        assert!(baseline.compare(&[], &changed).fails());
+        changed.depends_on.clear();
+        changed.untested = Some("date test failed".into());
+        assert!(baseline.compare(&[], &changed).fails());
+        baseline.conclusions = changed.clone();
+        assert!(!baseline.compare(&[], &changed).fails());
+    }
+
+    #[test]
+    fn baseline_checks_each_cause_even_when_the_overall_result_is_unchanged() {
+        let mut baseline = example();
+        let causes = vec![BTreeSet::from([Factor::Package("tool".into())]), BTreeSet::from([Factor::Package("other".into())])];
+        baseline.conclusions.findings[0].verdict = Verdict::Proven { causes: causes.clone() };
+        let each = causes.into_iter().map(|cause| crate::conclude::CauseInfluence { cause, influence: Influence::NotObserved }).collect();
+        baseline.conclusions.by_cause.insert("x.test".into(), each);
+        let mut current = baseline.conclusions.clone();
+        let each = current.by_cause.get_mut("x.test").unwrap();
+        each.reverse();
+        assert!(!baseline.compare(&[], &current).fails());
+        current.by_cause.get_mut("x.test").unwrap()[0].influence = Influence::Inconclusive;
+        assert!(baseline.compare(&[], &current).fails());
+    }
+}

@@ -10,11 +10,12 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use whydunit::{
+    baseline::Baseline,
     conclude::{Conclusions, Recorder, conclude},
     docker::{self, DockerRunner, Package},
     gate::{Outcome, conditions, passes, run_scenario},
     model::{Factor, Factors, Project, RunResult, RunSpec, Runner, Stage},
-    receipt::{RETRY_WARNING, printable, render, report},
+    receipt::{RETRY_WARNING, printable, render_comparison, report},
     secrets::Secrets,
     verdict::{Verdict, packages_in, surroundings},
 };
@@ -26,7 +27,8 @@ Usage: whydunit npm [folder] [options]
 Options:
   --allow-downloads               fetch the public files an install asks for, once
   --allow-downloads-from <hosts>  the same, but only from these hosts (a.com,b.com)
-  --fail-on-findings              exit with 1 if anything reportable was seen or left untested
+  --baseline <file>               compare with an accepted --json result
+  --fail-on-findings              exit with 1 for findings or untested cases (only new ones with a baseline)
   --report <file.html>            save a self-contained HTML report
   --json <file>                   save the full result
   --log <file>                    save the raw evidence of every experiment
@@ -78,6 +80,7 @@ struct NpmOptions<'a> {
     folder: Option<&'a str>,
     json: Option<&'a str>,
     report: Option<&'a str>,
+    baseline: Option<&'a str>,
     log: Option<&'a str>,
     fail_on_findings: bool,
     allow_downloads: bool,
@@ -101,6 +104,7 @@ impl<'a> NpmOptions<'a> {
                     }
                 }
                 "--fail-on-findings" => options.fail_on_findings = true,
+                "--baseline" => options.baseline = Some(value()?),
                 "--report" => options.report = Some(value()?),
                 "--json" => options.json = Some(value()?),
                 "--log" => options.log = Some(value()?),
@@ -114,8 +118,7 @@ impl<'a> NpmOptions<'a> {
 
 /// Checks that a result can be saved, since finding out an hour later would waste that
 /// hour. An older result in the file is kept until there is a new one.
-fn check_writable(file: Option<&str>) -> anyhow::Result<()> {
-    let Some(file) = file else { return Ok(()) };
+fn check_writable(file: &str) -> anyhow::Result<()> {
     File::options().create(true).append(true).open(file).map(drop).with_context(|| format!("could not write {file}"))
 }
 
@@ -135,13 +138,23 @@ struct Run {
 
 /// Keep partial results even if an experiment or the secret test failed.
 fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
-    check_writable(options.json)?;
-    check_writable(options.report)?;
-    check_writable(options.log)?;
+    let baseline = options.baseline.map(Baseline::read).transpose()?;
+    let mut paths = BTreeSet::new();
+    if let Some(path) = options.baseline {
+        paths.insert(fs::canonicalize(path)?);
+    }
+    for file in [options.json, options.report, options.log].into_iter().flatten() {
+        check_writable(file)?;
+        if !paths.insert(fs::canonicalize(file)?) {
+            bail!("choose separate paths for the baseline and each output file");
+        }
+    }
     let mut run = Run::default();
     let outcome = investigate(options, &mut run);
     let failed = outcome.as_ref().err().map(|error| format!("{error:#}"));
     let Run { packages, conclusions, downloaded, retry } = &run;
+    // A stopped investigation cannot establish that a previous finding is gone.
+    let comparison = baseline.filter(|_| outcome.is_ok()).map(|b| b.compare(packages, conclusions));
     if let Some(json) = options.json {
         let result = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -153,11 +166,12 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
             "untested": conclusions.untested,
             "depends_on": conclusions.depends_on,
             "downloads": downloaded,
+            "comparison": comparison,
         });
         save(json, &result)?;
     }
     if let Some(file) = options.report {
-        fs::write(file, report(packages, conclusions, failed.as_deref(), downloaded, retry.as_deref()))
+        fs::write(file, report(packages, conclusions, failed.as_deref(), downloaded, retry.as_deref(), comparison.as_ref()))
             .with_context(|| format!("could not write {file}"))?;
     }
     if failed.is_some() || conclusions.untested.is_some() {
@@ -167,7 +181,7 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
         println!("Secret results may be missing. No conclusion can be drawn from their absence.");
     }
     if failed.is_none() || !conclusions.findings.is_empty() {
-        print!("{}", render(packages, conclusions));
+        print!("{}", render_comparison(packages, conclusions, comparison.as_ref()));
     }
     if !downloaded.is_empty() {
         println!("The fake internet replayed {} real downloads.", downloaded.len());
@@ -176,7 +190,8 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
         println!("{RETRY_WARNING}\n{}", printable(command));
     }
     outcome?;
-    Ok(!options.fail_on_findings || (conclusions.findings.is_empty() && conclusions.untested.is_none()))
+    let findings = comparison.map_or(!conclusions.findings.is_empty() || conclusions.untested.is_some(), |c| c.fails());
+    Ok(!options.fail_on_findings || !findings)
 }
 
 fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {

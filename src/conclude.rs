@@ -6,13 +6,13 @@ use crate::{
     secrets::Secrets,
     verdict::{Finding, Investigation, Verdict, investigate, packages_in, run_enabled},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Mutex,
 };
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Conclusions {
     pub findings: Vec<Finding>,
     /// Whether secrets affect what is sent to each host, with every package on.
@@ -20,13 +20,14 @@ pub struct Conclusions {
     /// The same for each cause on its own, where a host has several.
     pub by_cause: BTreeMap<String, Vec<CauseInfluence>>,
     /// Why the clock and username could not be changed, if they could not.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub untested: Option<String>,
     /// Where no secret could be recognised in what was sent but it still changed: the
     /// secrets that change it when swapped alone.
     pub depends_on: BTreeMap<String, BTreeSet<String>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CauseInfluence {
     pub cause: Factors,
     pub influence: Influence,
