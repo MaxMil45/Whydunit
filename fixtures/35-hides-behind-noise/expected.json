@@ -52,5 +52,6 @@
         "influence": "Changed"
       }
     ]
-  }
+  },
+  "depends_on": { "noise.test": ["~/.aws/credentials"] }
 }

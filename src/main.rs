@@ -161,6 +161,7 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
             "influence": conclusions.influence,
             "by_cause": conclusions.by_cause,
             "untested": conclusions.untested,
+            "depends_on": conclusions.depends_on,
             "downloads": downloaded,
         });
         save(json, &report)?;

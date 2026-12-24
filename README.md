@@ -63,7 +63,9 @@ fake secret, and prints each address before it is fetched. Nothing is downloaded
    Anything less is reported as inconclusive, with no package named.
 
 Fake secrets are left in `~/.aws/credentials`, `~/.git-credentials`, `~/.npmrc`, `~/.ssh/id_ed25519`,
-`GITHUB_TOKEN` and `NPM_TOKEN`. They are new in every session. Looking for other well-known secret
+`GITHUB_TOKEN` and `NPM_TOKEN`. They are new in every session.
+If what gets sent changes with them but none can be recognised in it, such as when one is hashed, they
+are swapped one at a time to show which it depends on. Looking for other well-known secret
 files, such as `~/.netrc`, is reported too.
 
 ## Does it get the right answer?
@@ -100,7 +102,9 @@ engine and the planted cases, so treat the scores as a regression test, not inde
 
 The ideas are not new. Delta debugging is decades old, and
 [LDX](https://www.cs.purdue.edu/homes/dxu/pubs/ASPLOS16.pdf) (2016) inferred causes by changing an
-input and comparing executions. Whydunit applies them to package installs. The
+input and comparing executions.
+[Agrigento](https://www.ndss-symposium.org/ndss2017/ndss-2017-programme/obfuscation-resilient-privacy-leak-detection-mobile-apps-through-differential-analysis/)
+(2017) changed one private value at a time to find disguised leaks in Android apps. Whydunit applies them to package installs. The
 [design document](docs/design.md) explains the choices.
 
 ## Licence

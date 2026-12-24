@@ -76,6 +76,7 @@ HTTPS interception now works. Tracing is slow on very large installs; see the ph
 - "PROVEN" means proven *under the tested conditions*. The report states those conditions.
 - Whydunit never says "malicious" or "safe". It reports behaviour and cause.
 - Secret influence is `INFLUENCES`, `NOT OBSERVED` or `INCONCLUSIVE`. Random payloads are inconclusive unless a fake secret itself is found, once being enough because the secrets are random. If several causes contact one host, each is tested on its own.
+- If the data changes but holds no recognisable secret, such as when it is hashed or cut short, each secret is swapped alone, 5 runs each beside 5 unchanged runs. The report names those that are enough by themselves. This is tried in the first surroundings and set of packages where a change was seen, so there may be others.
 
 ## 5. Known limits
 

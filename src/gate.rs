@@ -31,6 +31,9 @@ pub struct Expected {
     /// Which cause leaks, for hosts that several contact.
     #[serde(default)]
     pub by_cause: BTreeMap<String, Vec<ExpectedCause>>,
+    /// Which secrets a disguised leak depends on.
+    #[serde(default)]
+    pub depends_on: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -75,7 +78,7 @@ impl ExpectedInfluence {
     }
 }
 
-pub fn score(expected: &Expected, Conclusions { findings, influence, by_cause, untested }: &Conclusions) -> Score {
+pub fn score(expected: &Expected, Conclusions { findings, influence, by_cause, untested, depends_on }: &Conclusions) -> Score {
     let answers: BTreeMap<&Behaviour, BTreeSet<&Factors>> =
         expected.findings.iter().map(|f| (&f.behaviour, f.causes.iter().collect())).collect();
     let rewritten = |b: &Behaviour| expected.findings.iter().find(|f| f.behaviour == *b).map(|f| &f.rewritten);
@@ -102,6 +105,7 @@ pub fn score(expected: &Expected, Conclusions { findings, influence, by_cause, u
                 && wanted.iter().all(|want| got.iter().any(|got| got.cause == want.cause && want.influence.matches(&got.influence)))
         })
     });
+    all_match &= *depends_on == expected.depends_on;
     Score { correct: all_match && influence_matches && untested.is_none(), false_accusations }
 }
 
@@ -339,6 +343,15 @@ mod tests {
         };
         assert!(blamed("a", "b") && !blamed("b", "a"));
         assert!(!score(&expected, &Conclusions::default()).correct);
+    }
+
+    #[test]
+    fn the_secret_a_leak_depends_on_must_be_the_right_one() {
+        let on = |name: &str| BTreeMap::from([("x.test".to_owned(), BTreeSet::from([name.to_owned()]))]);
+        let expected = Expected { depends_on: on("a"), ..Default::default() };
+        for (depends_on, correct) in [(on("a"), true), (on("b"), false), (BTreeMap::new(), false)] {
+            assert_eq!(score(&expected, &Conclusions { depends_on, ..Default::default() }).correct, correct);
+        }
     }
 
     #[test]
