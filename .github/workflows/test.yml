@@ -29,14 +29,48 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --locked -- --ignored --test-threads=1
-  # Every planted scenario takes about an hour, so it only runs when asked for.
-  gate:
+  # Every planted scenario, split over several machines because together they take over an
+  # hour. It only runs when asked for.
+  scenarios:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
-      - run: cargo run --locked --release -- gate
+      - run: cargo build --locked --release
+      # A wrong answer doesn't stop the rest. The gate below judges them all.
+      - run: |
+          n=0
+          for folder in fixtures/*/; do
+            if [ $((n % 8)) = ${{ matrix.part }} ]; then
+              ./target/release/whydunit gate --only "$(basename "$folder")" || true
+            fi
+            n=$((n + 1))
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-part-${{ matrix.part }}
+          path: runs/*/gate-report.json
+  # The same rules as `whydunit gate`: every scenario run and right, and nobody wrongly accused.
+  gate:
+    needs: scenarios
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: parts
+      - run: |
+          find parts -name gate-report.json -exec cat {} + | jq -s '[.[].scenarios[]] | sort_by(.id)' > gate-report.json
+          jq -r '.[] | "\(if .score.correct then "ok   " else "WRONG" end) \(.id) \(.experiments) experiments \(.seconds | round)s \(.error // "")"' gate-report.json
+          ls fixtures > wanted
+          jq -r '.[].id' gate-report.json | diff wanted -
+          jq -e 'all(.[]; .score.correct and .score.false_accusations == 0 and .error == null)' gate-report.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
