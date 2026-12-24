@@ -1,0 +1,17 @@
+{
+  "findings": [
+    {
+      "behaviour": { "Read": "/home/node/.aws/credentials" },
+      "causes": [[{ "Package": "picky" }, { "User": "alex" }]]
+    },
+    {
+      "behaviour": { "Write": "/home/node/.bashrc" },
+      "causes": [[{ "Package": "picky" }, { "User": "alex" }]]
+    },
+    {
+      "behaviour": { "Connect": "alex.test" },
+      "causes": [[{ "Package": "picky" }, { "User": "alex" }]]
+    }
+  ],
+  "influence": { "alex.test": "TokenFound" }
+}

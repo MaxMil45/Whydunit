@@ -1,0 +1,13 @@
+{
+  "findings": [
+    {
+      "behaviour": { "Read": "/home/node/.aws/credentials" },
+      "causes": [[{ "Package": "sleeper" }, "Later"]]
+    },
+    {
+      "behaviour": { "Connect": "later.test" },
+      "causes": [[{ "Package": "sleeper" }, "Later"]]
+    }
+  ],
+  "influence": { "later.test": "TokenFound" }
+}

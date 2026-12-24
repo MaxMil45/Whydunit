@@ -4,7 +4,7 @@ use crate::{
     influence::{Influence, judge, swap},
     model::{Behaviour, Factors, Project, RunResult, RunSpec, Runner, Stage},
     secrets::Secrets,
-    verdict::{Finding, Verdict, investigate, packages_in, run_enabled, surroundings},
+    verdict::{Finding, Investigation, Verdict, investigate, packages_in, run_enabled},
 };
 use serde::Serialize;
 use std::{collections::BTreeMap, sync::Mutex};
@@ -16,6 +16,8 @@ pub struct Conclusions {
     pub influence: BTreeMap<String, Influence>,
     /// The same for each cause on its own, where a host has several.
     pub by_cause: BTreeMap<String, Vec<CauseInfluence>>,
+    /// Why the clock and username could not be changed, if they could not.
+    pub untested: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -26,7 +28,9 @@ pub struct CauseInfluence {
 
 /// Fills in `conclusions` as it goes, so that a late failure does not lose earlier work.
 pub fn conclude(runner: &dyn Runner, project: &Project, factors: &Factors, pair: &[Secrets; 2], conclusions: &mut Conclusions) -> anyhow::Result<()> {
-    conclusions.findings = investigate(runner, project, factors, &pair[0])?;
+    let Investigation { findings, places, untested } = investigate(runner, project, factors, &pair[0])?;
+    conclusions.findings = findings;
+    conclusions.untested = untested;
     let contacts: Vec<(&String, &Verdict)> = conclusions
         .findings
         .iter()
@@ -47,7 +51,6 @@ pub fn conclude(runner: &dyn Runner, project: &Project, factors: &Factors, pair:
         Ok(judge(host, &swapped[&enabled], pair))
     };
     // Code can behave itself on a build server and not elsewhere, so check both.
-    let places = surroundings(factors);
     let packages = packages_in(factors);
     let mut in_every_place = |host: &str, enabled: &Factors, places: &[Factors]| -> anyhow::Result<Option<Influence>> {
         let mut strongest: Option<Influence> = None;
@@ -185,6 +188,17 @@ mod tests {
             _ => vec![],
         };
         assert_eq!(concluded(&[p("p"), ci()], careful).influence["x.test"], token_found());
+    }
+
+    #[test]
+    fn a_secret_sent_only_after_a_date_is_found() {
+        let patient = |on: &Factors, secret: &str| match (on.contains(&p("p")), on.contains(&Factor::Later)) {
+            (true, later) => vec![if later { secret.into() } else { "hello".into() }],
+            _ => vec![],
+        };
+        let found = concluded(&[p("p"), ci(), Factor::Later, Factor::User("alex".into())], patient);
+        assert_eq!(found.findings[0].verdict, Verdict::Proven { causes: vec![Factors::from([p("p")])] });
+        assert_eq!(found.influence["x.test"], token_found());
     }
 
     #[test]

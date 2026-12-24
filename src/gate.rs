@@ -16,8 +16,11 @@ use std::{
     time::Instant,
 };
 
-/// Offered in every scenario, so that offering one is not a hint.
-pub const ENVIRONMENT: [&str; 1] = ["CI"];
+/// Offered in every scenario, so that offering one is not a hint. The name is an ordinary
+/// one, because code that avoids build servers and sandboxes would avoid their names too.
+pub fn conditions() -> Factors {
+    Factors::from([Factor::Env("CI".into()), Factor::Later, Factor::User("alex".into())])
+}
 
 /// The known answer, which is never shown to the engine.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -72,7 +75,7 @@ impl ExpectedInfluence {
     }
 }
 
-pub fn score(expected: &Expected, Conclusions { findings, influence, by_cause }: &Conclusions) -> Score {
+pub fn score(expected: &Expected, Conclusions { findings, influence, by_cause, untested }: &Conclusions) -> Score {
     let answers: BTreeMap<&Behaviour, BTreeSet<&Factors>> =
         expected.findings.iter().map(|f| (&f.behaviour, f.causes.iter().collect())).collect();
     let rewritten = |b: &Behaviour| expected.findings.iter().find(|f| f.behaviour == *b).map(|f| &f.rewritten);
@@ -99,7 +102,7 @@ pub fn score(expected: &Expected, Conclusions { findings, influence, by_cause }:
                 && wanted.iter().all(|want| got.iter().any(|got| got.cause == want.cause && want.influence.matches(&got.influence)))
         })
     });
-    Score { correct: all_match && influence_matches, false_accusations }
+    Score { correct: all_match && influence_matches && untested.is_none(), false_accusations }
 }
 
 /// Every package in the project that runs code when installed.
@@ -153,8 +156,8 @@ pub struct Outcome {
     pub seconds: f64,
 }
 
-const PLANTED: usize = 42;
-const CLEAN: usize = 5;
+const PLANTED: usize = 46;
+const CLEAN: usize = 6;
 
 /// Every answer must be right, nobody wrongly accused, and every investigation finished.
 /// The planted behaviour is the same in every run, so there is no excuse for a miss.
@@ -177,7 +180,7 @@ pub fn run_scenario(runner: &dyn Runner, folder: &Path, log: &Path) -> anyhow::R
         .with_context(|| format!("unreadable {}", answer.display()))?;
     let tree = folder.join("tree");
     let mut factors = scripted_packages(&tree)?;
-    factors.extend(ENVIRONMENT.iter().map(|name| Factor::Env((*name).into())));
+    factors.extend(conditions());
 
     let started = Instant::now();
     let recorder = Recorder::new(runner);

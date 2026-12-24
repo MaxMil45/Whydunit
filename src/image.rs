@@ -3,13 +3,14 @@
 
 use std::{fs, io, path::Path, sync::OnceLock};
 
-const FILES: [(&str, &str); 6] = [
+const FILES: [(&str, &str); 7] = [
     ("Dockerfile", include_str!("../docker/Dockerfile")),
     ("sink.js", include_str!("../docker/sink.js")),
     ("entry.js", include_str!("../docker/entry.js")),
     ("switch.js", include_str!("../docker/switch.js")),
     ("fetch.js", include_str!("../docker/fetch.js")),
     ("download.js", include_str!("../docker/download.js")),
+    ("clock.c", include_str!("../docker/clock.c")),
 ];
 
 /// The image name, such as `whydunit-runner:5f0c…`.
@@ -36,7 +37,7 @@ mod tests {
     fn every_file_the_image_copies_is_included() {
         let dockerfile = FILES[0].1;
         let copied = dockerfile.lines().find_map(|line| line.strip_prefix("COPY ")).unwrap();
-        for name in copied.split(' ').filter(|name| name.contains(".js")) {
+        for name in copied.split(' ').filter(|name| name.contains('.')) {
             assert!(FILES.iter().any(|(file, _)| *file == name), "{name}");
         }
         let folder = tempfile::tempdir().unwrap();
