@@ -342,7 +342,7 @@ fn check_baseline(runs: &[RunResult]) -> anyhow::Result<Option<i32>> {
         let seen = if seen.is_empty() { "nothing reportable".into() } else { seen.into_iter().collect::<Vec<_>>().join(", ") };
         bail!(
             "this project fails before anything is changed, so a missing behaviour would prove nothing. \
-             A script may need a real download, which the fake internet only has with --allow-downloads. Seen, but not explained: {seen}"
+             A script may need a real download. Seen, but not explained: {seen}"
         );
     }
     Ok(exit_code)

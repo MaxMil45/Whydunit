@@ -35,3 +35,14 @@ fn answers_help_and_version_without_docker() {
         assert!(text.contains(expected), "{text}");
     }
 }
+
+#[test]
+fn an_aborted_run_saves_an_incomplete_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("report.html");
+    let (code, _) = whydunit(&["npm", "--report", file.to_str().unwrap()]);
+    assert_eq!(code, Some(2));
+    let page = std::fs::read_to_string(file).unwrap();
+    assert!(page.contains("INCOMPLETE INVESTIGATION") && page.contains("Docker is not running"));
+    assert!(!page.contains("No reportable behaviour"));
+}

@@ -6,17 +6,17 @@ use std::{
     io::{BufWriter, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{Mutex, atomic::{AtomicUsize, Ordering}},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use whydunit::{
     conclude::{Conclusions, Recorder, conclude},
-    docker::{self, DockerRunner},
+    docker::{self, DockerRunner, Package},
     gate::{Outcome, conditions, passes, run_scenario},
     model::{Factor, Factors, Project, RunResult, RunSpec, Runner, Stage},
-    receipt::render,
+    receipt::{RETRY_WARNING, printable, render, report},
     secrets::Secrets,
-    verdict::{packages_in, surroundings},
+    verdict::{Verdict, packages_in, surroundings},
 };
 
 const USAGE: &str = "\
@@ -27,6 +27,7 @@ Options:
   --allow-downloads               fetch the public files an install asks for, once
   --allow-downloads-from <hosts>  the same, but only from these hosts (a.com,b.com)
   --fail-on-findings              exit with 1 if anything reportable was seen or left untested
+  --report <file.html>            save a self-contained HTML report
   --json <file>                   save the full result
   --log <file>                    save the raw evidence of every experiment
   --help, --version";
@@ -62,7 +63,11 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(error) => {
-            eprintln!("{error:#}");
+            if error.to_string() == USAGE {
+                eprintln!("{USAGE}");
+            } else {
+                eprintln!("{}", printable(&format!("{error:#}")));
+            }
             ExitCode::from(2)
         }
     }
@@ -72,6 +77,7 @@ fn main() -> ExitCode {
 struct NpmOptions<'a> {
     folder: Option<&'a str>,
     json: Option<&'a str>,
+    report: Option<&'a str>,
     log: Option<&'a str>,
     fail_on_findings: bool,
     allow_downloads: bool,
@@ -95,6 +101,7 @@ impl<'a> NpmOptions<'a> {
                     }
                 }
                 "--fail-on-findings" => options.fail_on_findings = true,
+                "--report" => options.report = Some(value()?),
                 "--json" => options.json = Some(value()?),
                 "--log" => options.log = Some(value()?),
                 _ if arg.starts_with('-') || options.folder.is_some() => return None,
@@ -118,42 +125,25 @@ fn save(file: &str, contents: &impl Serialize) -> anyhow::Result<()> {
     Ok(out.flush()?)
 }
 
-/// Succeeds when the investigation finished, unless asked to fail on findings.
+#[derive(Default)]
+struct Run {
+    packages: Vec<Package>,
+    conclusions: Conclusions,
+    downloaded: BTreeSet<String>,
+    retry: Option<String>,
+}
+
+/// Keep partial results even if an experiment or the secret test failed.
 fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
     check_writable(options.json)?;
+    check_writable(options.report)?;
     check_writable(options.log)?;
-    let runner = DockerRunner::new(REAL_RUN_LIMIT)?;
-    eprintln!("Downloading packages without running them...");
-    let fetched = runner.fetch(Path::new(options.folder.unwrap_or(".")))?;
-    let packages = &fetched.packages;
-    let mut conclusions = Conclusions::default();
-    let mut downloaded = BTreeSet::new();
-    let mut outcome = Ok(());
-    let counted = Counted { runner: &runner, count: AtomicUsize::new(0) };
-    let recorder = Recorder::new(&counted);
-    if !packages.is_empty() {
-        let noun = if packages.len() == 1 { "package runs" } else { "packages run" };
-        eprintln!("{} {noun} code during install. Experimenting...", packages.len());
-        let mut factors: Factors = packages.iter().map(|p| Factor::Package(p.location.clone())).collect();
-        factors.extend(conditions());
-        let pair = Secrets::pair();
-        if options.allow_downloads {
-            downloaded = supply_downloads(&runner, &fetched.project(), &factors, &pair[0], &options.hosts)?;
-        }
-        outcome = if options.log.is_some() {
-            conclude(&recorder, &fetched.project(), &factors, &pair, &mut conclusions)
-        } else {
-            conclude(&counted, &fetched.project(), &factors, &pair, &mut conclusions)
-        };
-        counted.finish();
-    }
-    // What was found before a failure took a long time to find, so keep it.
+    let mut run = Run::default();
+    let outcome = investigate(options, &mut run);
     let failed = outcome.as_ref().err().map(|error| format!("{error:#}"));
-    if let Some(log) = options.log {
-        save(log, &recorder.into_runs())?;
-    }
+    let Run { packages, conclusions, downloaded, retry } = &run;
     if let Some(json) = options.json {
-        let report = serde_json::json!({
+        let result = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "error": failed,
             "packages": packages,
@@ -164,19 +154,88 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
             "depends_on": conclusions.depends_on,
             "downloads": downloaded,
         });
-        save(json, &report)?;
+        save(json, &result)?;
+    }
+    if let Some(file) = options.report {
+        fs::write(file, report(packages, conclusions, failed.as_deref(), downloaded, retry.as_deref()))
+            .with_context(|| format!("could not write {file}"))?;
+    }
+    if failed.is_some() || conclusions.untested.is_some() {
+        println!("INCOMPLETE INVESTIGATION");
+    }
+    if failed.is_some() && !conclusions.findings.is_empty() {
+        println!("Secret results may be missing. No conclusion can be drawn from their absence.");
     }
     if failed.is_none() || !conclusions.findings.is_empty() {
-        print!("{}", render(packages, &conclusions));
+        print!("{}", render(packages, conclusions));
     }
     if !downloaded.is_empty() {
         println!("The fake internet replayed {} real downloads.", downloaded.len());
     }
-    if failed.is_some() && !conclusions.findings.is_empty() {
-        println!("INCOMPLETE: the secret test did not finish, so this result says nothing about secrets that are not listed.");
+    if let Some(command) = retry {
+        println!("{RETRY_WARNING}\n{}", printable(command));
     }
     outcome?;
     Ok(!options.fail_on_findings || (conclusions.findings.is_empty() && conclusions.untested.is_none()))
+}
+
+fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
+    let runner = DockerRunner::new(REAL_RUN_LIMIT)?;
+    eprintln!("Downloading packages without running them...");
+    let fetched = runner.fetch(Path::new(options.folder.unwrap_or(".")))?;
+    run.packages.clone_from(&fetched.packages);
+    let packages = &run.packages;
+    if packages.is_empty() {
+        if let Some(log) = options.log {
+            save(log, &Vec::<()>::new())?;
+        }
+        return Ok(());
+    }
+    let noun = if packages.len() == 1 { "package runs" } else { "packages run" };
+    eprintln!("{} {noun} code during install. Experimenting...", packages.len());
+    let mut factors: Factors = packages.iter().map(|p| Factor::Package(p.location.clone())).collect();
+    factors.extend(conditions());
+    let pair = Secrets::pair();
+    if options.allow_downloads {
+        run.downloaded = supply_downloads(&runner, &fetched.project(), &factors, &pair[0], &options.hosts)?;
+    }
+    let counted = Counted { runner: &runner, count: AtomicUsize::new(0), wanted: Mutex::default(), supplied: &run.downloaded };
+    let recorder = Recorder::new(&counted);
+    let outcome = if options.log.is_some() {
+        conclude(&recorder, &fetched.project(), &factors, &pair, &mut run.conclusions)
+    } else {
+        conclude(&counted, &fetched.project(), &factors, &pair, &mut run.conclusions)
+    };
+    counted.finish();
+    let wanted = counted.wanted.lock().unwrap();
+    let unfinished = outcome.is_err() || run.conclusions.untested.is_some()
+        || run.conclusions.findings.iter().any(|f| matches!(f.verdict, Verdict::Inconclusive { .. }));
+    if unfinished && let Some(hosts) = wanted.as_ref() {
+        run.retry = Some(retry_command(options, hosts));
+    }
+    if let Some(log) = options.log {
+        save(log, &recorder.into_runs())?;
+    }
+    outcome
+}
+
+fn retry_command(options: &NpmOptions, wanted: &BTreeSet<String>) -> String {
+    let folder = options.folder.unwrap_or(".");
+    let folder = if cfg!(windows) { folder.replace('\'', "''") } else { folder.replace('\'', "'\\''") };
+    let hosts = if wanted.is_empty() {
+        "<hosts>".into()
+    } else {
+        wanted.union(&options.hosts).filter(|host| plain_host(host)).cloned().collect::<Vec<_>>().join(",")
+    };
+    format!("whydunit npm '{folder}' --allow-downloads-from '{hosts}'")
+}
+
+/// Only put ordinary DNS names in a command someone might paste into a shell.
+fn plain_host(host: &str) -> bool {
+    host.len() <= 253 && host.contains('.') && host.split('.').all(|part| {
+        !part.is_empty() && part.len() <= 63 && !part.starts_with('-') && !part.ends_with('-')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 /// Finds what the install downloads, a layer at a time, since one file or redirect can
@@ -244,6 +303,9 @@ fn refusal(url: &str, secrets: &Secrets, hosts: &BTreeSet<String>) -> Option<&'s
 struct Counted<'a> {
     runner: &'a DockerRunner,
     count: AtomicUsize,
+    supplied: &'a BTreeSet<String>,
+    /// None until an install breaks. An empty set means we have no usable hosts.
+    wanted: Mutex<Option<BTreeSet<String>>>,
 }
 
 impl Counted<'_> {
@@ -259,6 +321,18 @@ impl Counted<'_> {
 impl Runner for Counted<'_> {
     fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
         let result = self.runner.run(spec);
+        if let Ok(run) = &result && (!run.completed || run.exit_code != Some(0)) {
+            let mut wanted = self.wanted.lock().unwrap();
+            let hosts = wanted.get_or_insert_default();
+            for url in run.downloads.difference(self.supplied) {
+                if let Some(rest) = url.strip_prefix("https://")
+                    && let Some((host, _)) = rest.split_once('/')
+                    && plain_host(host) && refusal(url, &spec.secrets, &BTreeSet::new()).is_none()
+                {
+                    hosts.insert(host.to_lowercase());
+                }
+            }
+        }
         let count = self.count.fetch_add(1, Ordering::Relaxed) + 1;
         if std::io::stderr().is_terminal() {
             eprint!("\r{count} experiments");
@@ -341,6 +415,15 @@ fn summary(outcomes: &[Outcome], passed: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_commands_use_reviewable_hosts_or_a_placeholder() {
+        let options = NpmOptions::parse(&["my app", "--allow-downloads-from", "a.test", "--report", "app.html"]).unwrap();
+        assert_eq!(options.report, Some("app.html"));
+        let wanted = BTreeSet::from(["b.test".into(), "x.test'; echo bad".into()]);
+        assert_eq!(retry_command(&options, &wanted), "whydunit npm 'my app' --allow-downloads-from 'a.test,b.test'");
+        assert!(retry_command(&options, &BTreeSet::new()).ends_with("--allow-downloads-from '<hosts>'"));
+    }
 
     #[test]
     fn options_can_come_in_any_order() {
