@@ -29,7 +29,7 @@ pub fn render(packages: &[Package], conclusions: &Conclusions) -> String {
 fn write_receipt(
     text: &mut String,
     packages: &[Package],
-    Conclusions { findings, influence, by_cause }: &Conclusions,
+    Conclusions { findings, influence, by_cause, depends_on }: &Conclusions,
 ) -> std::fmt::Result {
     if findings.is_empty() {
         writeln!(text, "No reportable behaviour seen.\n")?;
@@ -89,6 +89,10 @@ fn write_receipt(
                     }
                 }
                 None => writeln!(text, "  Secret    {}", secret_words(influence))?,
+            }
+            if let Some(names) = depends_on.get(host) {
+                let names: Vec<_> = names.iter().map(|name| format!("only the fake {name}")).collect();
+                writeln!(text, "            Swapping {} was enough to change it", names.join(", or "))?;
             }
         }
         writeln!(text)?;
@@ -362,10 +366,24 @@ This covers one tested setup: Linux, a fake internet and fake secrets. It does n
             findings: vec![contact(proven(&[&["a"], &["b"]]))],
             influence: BTreeMap::from([("x.test".into(), found(&["NPM_TOKEN"]))]),
             by_cause: BTreeMap::from([("x.test".into(), vec![one("a", Influence::NotObserved), one("b", found(&["NPM_TOKEN"]))])]),
+            ..Default::default()
         };
         let text = render(&[package("a"), package("b")], &conclusions);
         assert!(text.contains("  Secret    a 1.2.3: changing the fake secrets changed nothing that was sent\n"), "{text}");
         assert!(text.contains("  Secret    b 1.2.3: the fake NPM_TOKEN was found in what was sent\n"), "{text}");
+    }
+
+    #[test]
+    fn a_disguised_leak_says_which_secret_it_depends_on() {
+        let conclusions = Conclusions {
+            findings: vec![contact(proven(&[&["a"]]))],
+            influence: BTreeMap::from([("x.test".into(), found(&[]))]),
+            depends_on: BTreeMap::from([("x.test".into(), BTreeSet::from(["NPM_TOKEN".into(), "~/.npmrc".into()]))]),
+            ..Default::default()
+        };
+        let text = render(&[package("a")], &conclusions);
+        let words = "changed what was sent\n            Swapping only the fake NPM_TOKEN, or only the fake ~/.npmrc was enough to change it\n";
+        assert!(text.contains(words), "{text}");
     }
 
     #[test]

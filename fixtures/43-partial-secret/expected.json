@@ -27,5 +27,6 @@
   ],
   "influence": {
     "partial.test": "Changed"
-  }
+  },
+  "depends_on": { "partial.test": ["~/.aws/credentials"] }
 }

@@ -60,7 +60,9 @@ fake secret, and prints each address before it is fetched. Nothing is downloaded
    Anything less is reported as inconclusive, with no package named.
 
 Fake secrets are left in `~/.aws/credentials`, `~/.git-credentials`, `~/.npmrc`, `~/.ssh/id_ed25519`,
-`GITHUB_TOKEN` and `NPM_TOKEN`. They are new in every session. Looking for other well-known secret
+`GITHUB_TOKEN` and `NPM_TOKEN`. They are new in every session.
+If what gets sent changes with them but none can be recognised in it, such as when one is hashed, they
+are swapped one at a time to show which it depends on. Looking for other well-known secret
 files, such as `~/.netrc`, is reported too.
 
 ## Does it get the right answer?

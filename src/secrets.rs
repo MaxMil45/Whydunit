@@ -45,6 +45,18 @@ impl Secrets {
         Self { values }
     }
 
+    pub fn names(&self) -> impl Iterator<Item = &'static str> {
+        self.values.keys().copied()
+    }
+
+    /// The same set, with one secret taken from another set.
+    #[must_use]
+    pub fn with(&self, name: &'static str, other: &Self) -> Self {
+        let mut values = self.values.clone();
+        values.insert(name, other.values[name].clone());
+        Self { values }
+    }
+
     fn value(&self, name: &str, n: usize) -> &str {
         &self.values[name][n]
     }
