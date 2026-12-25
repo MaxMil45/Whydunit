@@ -72,16 +72,17 @@ pub fn sarif(lock: &Path, packages: &[Package], conclusions: &Conclusions, error
         let (id, description) = rule(behaviour);
         rules.entry(id).or_insert_with(|| json!({"id": id, "shortDescription": {"text": description}}));
         let mut places = BTreeSet::new();
-        let level = if let Verdict::Proven { causes } = &finding.verdict {
+        let mut level = "note";
+        if let Verdict::Proven { causes } = &finding.verdict {
             places.extend(causes.iter().flatten().filter_map(location));
-            match behaviour {
-                Behaviour::Connect(_) if secret_contact(finding, conclusions) => "error",
-                Behaviour::Connect(_) | Behaviour::Read(_) => "warning",
-                _ => "note",
+            if matches!(behaviour, Behaviour::Connect(_) | Behaviour::Read(_)) {
+                level = "warning";
             }
-        } else {
-            "note"
-        };
+        }
+        // Code scanning sorts by level, so without this an unproven one would come last.
+        if secret_contact(finding, conclusions) {
+            level = "error";
+        }
         let (verb, what) = action(behaviour);
         let mut message = format!("{verb} {what} ({})", status(finding));
         for (label, value) in details(finding, packages, conclusions) {

@@ -37,6 +37,23 @@ class ActionTests(unittest.TestCase):
         self.assertIn("npm 'my app' & \"b\"", html.unescape(summary(result, "npm 'my app' & \"b\"")[0]))
         self.assertLess(len(summary(result, "&" * 90000)[0]), 65535)
 
+    def test_a_secret_without_a_proven_cause_comes_first(self):
+        proven = {"Proven": {"causes": [[{"Package": "a"}]]}}
+        unproven = {"Inconclusive": {"reason": "it varies"}}
+        quiet, leak = {"Connect": "quiet.test"}, {"Connect": "leak.test"}
+        result = {
+            "error": None, "untested": None, "unsettled": [],
+            "influence": {"quiet.test": "NotObserved", "leak.test": {"Influences": {"found": ["NPM_TOKEN"]}}},
+            "packages": [{"location": "a", "version": "2"}],
+            "findings": [{"behaviour": quiet, "verdict": proven}, {"behaviour": leak, "verdict": unproven}],
+            "comparison": {"new": [quiet, leak], "changed": [], "gone": [], "unchanged": [],
+                           "previous_versions": {}, "new_untested": False, "new_unsettled": []}
+        }
+        body, _ = summary(result, "")
+        self.assertIn("Fake secrets affected", body)
+        self.assertIn("no proven cause", body)
+        self.assertLess(body.index("leak.test"), body.index("quiet.test"))
+
     def test_no_new_findings_only_updates_an_existing_comment(self):
         api = Mock(return_value=[[]])
         update(api, "owner/repo", "3", "quiet", False)

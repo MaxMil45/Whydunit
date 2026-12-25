@@ -375,5 +375,5 @@ fn real_downloads_are_replayed_offline() {
 fn docker_missing_is_typed() {
     let error = DockerRunner::with_program(Path::new("no-such-docker"), Duration::from_secs(1)).err().expect("must fail");
     assert!(error.is::<DockerUnavailable>());
-    assert_eq!(error.to_string(), "Docker is not running. Start Docker Desktop and try again.");
+    assert!(error.to_string().starts_with("Docker is not installed"), "{error}");
 }

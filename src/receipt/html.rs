@@ -33,10 +33,10 @@ pub fn report(
     let mut previous = None;
     for finding in ordered(conclusions) {
         let proven = matches!(finding.verdict, Verdict::Proven { .. });
-        if previous != Some(proven) {
-            let heading = if proven { "Proven causes" } else { "Without a proven cause" };
+        let heading = heading(finding, conclusions);
+        if previous != Some(heading) {
             write!(page, "<h2>{heading}</h2>").unwrap();
-            previous = Some(proven);
+            previous = Some(heading);
         }
         let (verb, what) = action(&finding.behaviour);
         let badge = status(finding);
@@ -134,5 +134,30 @@ mod tests {
             assert!(order.map(|s| text.to_lowercase().find(s).unwrap()).is_sorted());
             assert!(text.contains("2 of 5 identical runs"));
         }
+
+        // A secret that was sent matters more than a proven but harmless cause.
+        conclusions.influence.insert("unknown.test".into(), Influence::Influences { found: BTreeSet::from(["NPM_TOKEN".into()]) });
+        let accepted = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"), "error": null, "downloads": [], "packages": packages, "findings": [],
+            "influence": {}, "by_cause": {}, "untested": null, "depends_on": {}
+        });
+        let accepted: crate::baseline::Baseline = serde_json::from_value(accepted).unwrap();
+        let diff = accepted.compare(&packages, &conclusions);
+        assert!(diff.fails());
+        for diff in [None, Some(&diff)] {
+            let page = report(&packages, &conclusions, None, &BTreeSet::new(), None, diff);
+            for text in [page, render_comparison(&packages, &conclusions, diff)] {
+                let start = if text.contains("<html") { "<h2>fake secrets affected" } else { "\nfake secrets affected" };
+                let order = [start, "secret.test", "unknown.test", "proven causes", "other.test", "/credentials", "/file"];
+                assert!(order.map(|s| text.to_lowercase().find(s).unwrap()).is_sorted(), "{text}");
+                assert!(!text.to_lowercase().contains("without a proven cause"), "{text}");
+                assert!(text.contains("1 behaviour has no proven cause") || text.contains("<html"), "{text}");
+            }
+        }
+        let results = sarif(std::path::Path::new("package-lock.json"), &packages, &conclusions, None);
+        let results = results["runs"][0]["results"].as_array().unwrap();
+        let levels: Vec<_> = results.iter().map(|r| r["level"].as_str().unwrap()).collect();
+        assert_eq!(levels, ["error", "error", "warning", "warning", "note"]);
+        assert!(results[1]["message"]["text"].as_str().unwrap().starts_with("CONTACTS unknown.test (INTERMITTENT)"));
     }
 }

@@ -36,21 +36,25 @@ def changes(result):
     versions = {p["location"]: p["version"] for p in result["packages"]}
     before = diff["previous_versions"]
     findings = {key(f["behaviour"]): f["verdict"] for f in result["findings"]}
+
+    def sent_secret(behaviour):
+        host = behaviour.get("Connect")
+        return bool(host) and "Influences" in result["influence"].get(host, {})
+
     for label, group in [("New", new), ("Changed", changed), ("Gone", gone)]:
         if not group:
             continue
         yield f"\n{label}"
-        for behaviour in group:
+        for behaviour in sorted(group, key=lambda b: label != "Gone" and not sent_secret(b)):
             yield describe(behaviour)
             if label == "Gone":
                 continue
+            if sent_secret(behaviour):
+                yield "  Fake secrets affected what was sent."
             verdict = findings[key(behaviour)]
             if "Proven" not in verdict:
                 yield f"  {next(iter(verdict))}, no proven cause"
                 continue
-            host = behaviour.get("Connect")
-            if host and "Influences" in result["influence"].get(host, {}):
-                yield "  Fake secrets affected what was sent."
             seen = set()
             for i, cause in enumerate(verdict["Proven"]["causes"]):
                 names = [f["Package"] for f in cause if isinstance(f, dict) and "Package" in f]
