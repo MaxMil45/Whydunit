@@ -44,7 +44,7 @@ Three features make this different from a trace viewer:
 1. **Fetch** packages with internet access and scripts disabled. No package code runs.
 2. **Run** in a disposable container with no internet. A fake internet answers every DNS name and records requests.
 3. **Observe** files, processes and connections with `strace`, and compare the disk before and after. The tracer runs as root and the install does not, so the evidence is out of its reach.
-4. **Set aside the noise floor**, meaning whatever happens with every factor turned off. Anything reportable in it is shown as inconclusive, never hidden.
+4. **Set aside the noise floor**, meaning whatever happens with every factor turned off. Anything reportable in it is shown as inconclusive, never hidden. If nothing reportable happened with everything on, this step [is skipped](fewer-runs.md).
 5. **Search** by turning factors off and on until a minimal cause remains (delta debugging). Then, for each member of that cause, remove only that member and search again if the behaviour is still there. This finds alternatives that share a member.
 6. **Confirm** using fresh runs that were not used in the search.
 7. **Report**, with every claim linked to its runs.

@@ -117,10 +117,7 @@ pub fn investigate(runner: &dyn Runner, project: &Project, all: &Factors, secret
     let mut places = surroundings(all);
     let mut everything: Vec<Factors> = places.iter().map(|place| &packages | place).collect();
 
-    // Switched on and off by turns, so that a passing disturbance affects both alike.
-    let sets: Vec<Factors> = everything.iter().chain(&places).cloned().collect();
-    let mut baselines = lab.repeat(Stage::Baseline, &sets)?;
-    let mut quiet = baselines.split_off(places.len());
+    let (mut baselines, mut quiet) = lab.baselines(&everything, &places)?;
     let mut exit_code = None;
     let mut untested = None;
     for n in (0..places.len()).rev() {
@@ -348,6 +345,9 @@ fn check_baseline(runs: &[RunResult]) -> anyhow::Result<Option<i32>> {
     Ok(exit_code)
 }
 
+/// The runs of each set of factors, in the order the sets were given.
+type Batches = Vec<Vec<RunResult>>;
+
 struct Lab<'a> {
     runner: &'a dyn Runner,
     project: &'a Project,
@@ -368,9 +368,36 @@ impl Lab<'_> {
         }
     }
 
-    /// Runs each set five times, taking turns, and returns the runs of each set.
-    fn repeat(&self, stage: Stage, sets: &[Factors]) -> anyhow::Result<Vec<Vec<RunResult>>> {
-        let specs: Vec<_> = (0..REPEATS).flat_map(|_| sets.iter().map(|set| self.spec(stage, set))).collect();
+    /// Runs everything five times in each place, and the same with every package switched
+    /// off, which shows what the packages are not to blame for. If they did nothing worth
+    /// reporting in any run, there is no blame to settle, so the second half is left out.
+    fn baselines(&self, on: &[Factors], off: &[Factors]) -> anyhow::Result<(Batches, Batches)> {
+        let silent = |runs: &[Vec<RunResult>]| {
+            !runs.iter().flatten().any(|run| !run.completed || run.exit_code != Some(0) || run.behaviours.iter().any(is_reportable))
+        };
+        let add = |to: &mut Batches, more: Batches| to.iter_mut().zip(more).for_each(|(to, more)| to.extend(more));
+        let mut with = self.repeat(Stage::Baseline, on, 1)?;
+        let mut done = 1;
+        if silent(&with) {
+            add(&mut with, self.repeat(Stage::Baseline, on, REPEATS - 1)?);
+            done = REPEATS;
+            if silent(&with) {
+                return Ok((with, vec![Vec::new(); off.len()]));
+            }
+        }
+        // Switched on and off by turns, so that a passing disturbance affects both alike.
+        let without = self.repeat(Stage::Baseline, off, 1)?;
+        let both: Vec<Factors> = on.iter().filter(|_| done < REPEATS).chain(off).cloned().collect();
+        let mut rest = self.repeat(Stage::Baseline, &both, REPEATS - 1)?;
+        let mut quiet = without;
+        add(&mut quiet, rest.split_off(both.len() - off.len()));
+        add(&mut with, rest);
+        Ok((with, quiet))
+    }
+
+    /// Runs each set this many times, taking turns, and returns the runs of each set.
+    fn repeat(&self, stage: Stage, sets: &[Factors], times: usize) -> anyhow::Result<Batches> {
+        let specs: Vec<_> = (0..times).flat_map(|_| sets.iter().map(|set| self.spec(stage, set))).collect();
         let mut runs = vec![Vec::new(); sets.len()];
         for (n, run) in run_all(self.runner, &specs)?.into_iter().enumerate() {
             runs[n % sets.len()].push(run);
@@ -417,7 +444,7 @@ impl Lab<'_> {
                 wanted.push(set.clone());
             }
         }
-        let runs = self.repeat(Stage::Confirm, &wanted)?;
+        let runs = self.repeat(Stage::Confirm, &wanted, REPEATS)?;
         self.confirmations.extend(wanted.into_iter().zip(runs));
         for (set, expected) in &predictions {
             if let Some(reason) = self.contradiction(behaviour, set, *expected, exit_code) {
@@ -633,6 +660,35 @@ mod tests {
     #[test]
     fn three_of_five_is_intermittent() {
         assert_eq!(verdict(|on, nth| done(0, on.len() == 8 && nth < 3)), Verdict::Intermittent { seen: 3 });
+    }
+
+    /// Runs of everything, and runs with every package switched off.
+    fn baseline_runs(script: impl Fn(&Factors, usize) -> RunResult + Sync) -> (usize, usize) {
+        let all: Factors = (0..8).map(p).collect();
+        let runner = FakeRunner { script, counts: Mutex::default() };
+        let _ = investigate(&runner, &Project::Folder(".".into()), &all, &Secrets::from_seed(1, 0));
+        let counts = runner.counts.into_inner().unwrap();
+        (counts[&all], counts.get(&Factors::new()).copied().unwrap_or(0))
+    }
+
+    #[test]
+    fn only_a_silent_project_skips_the_runs_with_everything_off() {
+        assert_eq!(baseline_runs(|_, _| done(0, false)), (REPEATS, 0));
+        // One sighting, a failure or an unfinished run is enough to need them all.
+        for nth_run in 0..REPEATS {
+            let everything = |on: &Factors, nth| on.len() == 8 && nth == nth_run;
+            assert_eq!(baseline_runs(|on, nth| done(0, everything(on, nth))), (REPEATS, REPEATS));
+            assert_eq!(baseline_runs(|on, nth| done(i32::from(everything(on, nth)), false)), (REPEATS, REPEATS));
+            assert_eq!(baseline_runs(|on, nth| if everything(on, nth) { RunResult::default() } else { done(0, false) }), (REPEATS, REPEATS));
+        }
+    }
+
+    #[test]
+    fn a_single_late_sighting_is_still_reported() {
+        assert_eq!(verdict(|on, nth| done(0, on.len() == 8 && nth == REPEATS - 1)), Verdict::Intermittent { seen: 1 });
+        // It may be npm's own doing, which only the runs with everything off can show.
+        let noise = verdict(|on, nth| done(0, if on.is_empty() { nth == 0 } else { nth == REPEATS - 1 }));
+        assert_eq!(noise, Verdict::Inconclusive { reason: "it also happens with every package switched off".into() });
     }
 
     #[test]

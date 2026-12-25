@@ -28,7 +28,9 @@ def load(files):
         raise ValueError("Missing, duplicated or changed project")
     for row in rows:
         if row["status"] == "paired":
-            if not row["trace_complete"] or row["exit"] != 0 or row["runs"]["Baseline"] != 30:
+            # A silent project skips the 15 runs with every package switched off.
+            baselines = {30} if row["findings"] else {15, 30}
+            if not row["trace_complete"] or row["exit"] != 0 or row["runs"]["Baseline"] not in baselines:
                 raise ValueError(f"Invalid pair for {row['name']}")
             verdicts = row["findings"].get("contact", {})
             for verdict in ("proven", "intermittent", "inconclusive"):
