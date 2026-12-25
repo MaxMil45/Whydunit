@@ -97,19 +97,17 @@ fn check_real_dir(path: &Path, label: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn is_link(meta: &Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
+    use std::os::windows::fs::MetadataExt;
+    // Junctions are reparse points, but do not count as symbolic links.
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link(meta: &Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 fn measure(dir: &Path) -> anyhow::Result<(u64, usize, bool)> {
