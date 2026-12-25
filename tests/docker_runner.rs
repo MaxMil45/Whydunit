@@ -372,6 +372,22 @@ fn real_downloads_are_replayed_offline() {
 }
 
 #[test]
+#[ignore = "needs docker"]
+fn a_failing_install_shows_npm_error() {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let result = run(r"console.error('missing native tool: fake-cmake\x1b[31m!\u202e');process.exit(1)");
+    assert!(result.completed, "{result:?}");
+    assert_eq!(result.exit_code, Some(1));
+    let output = result.output.as_deref().expect("failing install should keep output");
+    assert!(output.contains("missing native tool: fake-cmake!"), "{output}");
+    assert!(!output.contains(['\x1b', '\u{202e}']), "{output}");
+    let error = whydunit::verdict::check_baseline(&[result]).unwrap_err().to_string();
+    assert!(error.contains(whydunit::verdict::INSTALL_OUTPUT_LABEL), "{error}");
+    assert!(error.contains("missing native tool: fake-cmake!"), "{error}");
+    println!("{error}");
+}
+
+#[test]
 fn docker_missing_is_typed() {
     let error = DockerRunner::with_program(Path::new("no-such-docker"), Duration::from_secs(1)).err().expect("must fail");
     assert!(error.is::<DockerUnavailable>());
