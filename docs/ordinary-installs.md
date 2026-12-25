@@ -39,7 +39,7 @@ Across the 50 pairs, single traces took **50 runs and 118 seconds** in total.
 Full investigations took **2,002 runs and 1,450 seconds**, about 12.3 times
 as long. Median times were 1.5 and 16.2 seconds respectively. The engine ran
 1,500 baselines, seven searches, 345 confirmations and 150 secret experiments.
-Even the 39 quiet projects needed 30 runs apiece.
+Even the 39 quiet projects needed 30 runs apiece. They [now need 15](fewer-runs.md).
 
 Including failures and timeouts, the engine started 2,388 experiments in 2,289
 seconds, plus 64 separate traces in 313 seconds. Summed project time with setup
