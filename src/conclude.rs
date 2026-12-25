@@ -6,9 +6,13 @@ use crate::{
     secrets::Secrets,
     verdict::{Finding, Investigation, Verdict, investigate, packages_in, run_enabled},
 };
+use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
     sync::Mutex,
 };
 
@@ -154,6 +158,180 @@ impl Runner for Recorder<'_> {
         self.runs.lock().expect("no run panicked").push(record);
         Ok(result)
     }
+}
+
+/// Secret values as stored in a saved run log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSecrets {
+    pub values: BTreeMap<String, Vec<String>>,
+}
+
+/// One decoded experiment from either a legacy array log or a compact format-2 log.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct SavedRecord {
+    pub stage: Stage,
+    pub enabled: Factors,
+    pub secrets: SavedSecrets,
+    pub result: RunResult,
+}
+
+const LOG_FORMAT: u8 = 2;
+
+#[derive(Serialize, Deserialize)]
+struct CompactLog {
+    format: u8,
+    behaviours: Vec<Behaviour>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    common: Vec<usize>,
+    secrets: Vec<SavedSecrets>,
+    runs: Vec<CompactRun>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CompactRun {
+    stage: Stage,
+    enabled: Factors,
+    secrets: usize,
+    result: CompactResult,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CompactResult {
+    completed: bool,
+    problem: Option<String>,
+    exit_code: Option<i32>,
+    behaviours: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    missing: Vec<usize>,
+    uncaptured: bool,
+    payloads: BTreeMap<String, Vec<Vec<u8>>>,
+    downloads: BTreeSet<String>,
+    unanswered: BTreeSet<String>,
+}
+
+/// Saves experiments as compact JSON. Each behaviour and secret set is stored once;
+/// behaviours seen in more than half of the runs move to `common` so each run records
+/// only its additions and any `missing` entries.
+pub fn write_runs(file: &Path, runs: &[Record]) -> anyhow::Result<()> {
+    let mut behaviour_set: BTreeSet<&Behaviour> = BTreeSet::new();
+    for run in runs {
+        behaviour_set.extend(&run.result.behaviours);
+    }
+    let behaviours: Vec<Behaviour> = behaviour_set.iter().map(|b| (*b).clone()).collect();
+    let behaviour_ids: BTreeMap<&Behaviour, usize> = behaviour_set.into_iter().enumerate().map(|(i, b)| (b, i)).collect();
+
+    let mut counts = vec![0usize; behaviours.len()];
+    let mut run_ids = Vec::with_capacity(runs.len());
+    for run in runs {
+        let ids: Vec<usize> = run.result.behaviours.iter().map(|b| behaviour_ids[b]).collect();
+        for &id in &ids {
+            counts[id] += 1;
+        }
+        run_ids.push(ids);
+    }
+    let mut is_common = vec![false; behaviours.len()];
+    let mut common = Vec::new();
+    if runs.len() >= 2 {
+        for (id, &count) in counts.iter().enumerate() {
+            if count * 2 > runs.len() {
+                is_common[id] = true;
+                common.push(id);
+            }
+        }
+    }
+
+    let mut secret_ids: BTreeMap<&BTreeMap<&'static str, Vec<String>>, usize> = BTreeMap::new();
+    let mut secrets: Vec<SavedSecrets> = Vec::new();
+    let mut compact_runs = Vec::with_capacity(runs.len());
+    for (run, ids) in runs.iter().zip(run_ids) {
+        let secret_id = *secret_ids.entry(run.secrets.values()).or_insert_with(|| {
+            let id = secrets.len();
+            let values = run.secrets.values().iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect();
+            secrets.push(SavedSecrets { values });
+            id
+        });
+        let mut extra = Vec::new();
+        let mut present = BTreeSet::new();
+        for id in ids {
+            if is_common[id] {
+                present.insert(id);
+            } else {
+                extra.push(id);
+            }
+        }
+        let missing: Vec<usize> = common.iter().copied().filter(|id| !present.contains(id)).collect();
+        compact_runs.push(CompactRun {
+            stage: run.stage,
+            enabled: run.enabled.clone(),
+            secrets: secret_id,
+            result: CompactResult {
+                completed: run.result.completed,
+                problem: run.result.problem.clone(),
+                exit_code: run.result.exit_code,
+                behaviours: extra,
+                missing,
+                uncaptured: run.result.uncaptured,
+                payloads: run.result.payloads.clone(),
+                downloads: run.result.downloads.clone(),
+                unanswered: run.result.unanswered.clone(),
+            },
+        });
+    }
+
+    let log = CompactLog { format: LOG_FORMAT, behaviours, common, secrets, runs: compact_runs };
+    let mut out = BufWriter::new(File::create(file).with_context(|| format!("could not write {}", file.display()))?);
+    serde_json::to_writer(&mut out, &log)?;
+    Ok(out.flush()?)
+}
+
+/// Reads either a compact format-2 log or a legacy JSON array log.
+pub fn decode_runs(bytes: &[u8]) -> anyhow::Result<Vec<SavedRecord>> {
+    if bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'[') {
+        return Ok(serde_json::from_slice(bytes)?);
+    }
+    let log: CompactLog = serde_json::from_slice(bytes)?;
+    if log.format != LOG_FORMAT {
+        bail!("unsupported run log format: {}", log.format);
+    }
+    let lookup = |id: usize| log.behaviours.get(id).cloned().with_context(|| format!("run log references missing behaviour {id}"));
+    let mut common = BTreeSet::new();
+    for &id in &log.common {
+        if id >= log.behaviours.len() {
+            bail!("run log references missing common behaviour {id}");
+        }
+        common.insert(id);
+    }
+    let mut records = Vec::with_capacity(log.runs.len());
+    for run in log.runs {
+        let secrets = log.secrets.get(run.secrets).cloned().with_context(|| format!("run log references missing secret set {}", run.secrets))?;
+        let mut ids = common.clone();
+        for &id in &run.result.missing {
+            ids.remove(&id);
+        }
+        for &id in &run.result.behaviours {
+            ids.insert(id);
+        }
+        let mut behaviours = BTreeSet::new();
+        for id in ids {
+            behaviours.insert(lookup(id)?);
+        }
+        records.push(SavedRecord {
+            stage: run.stage,
+            enabled: run.enabled,
+            secrets,
+            result: RunResult {
+                completed: run.result.completed,
+                problem: run.result.problem,
+                exit_code: run.result.exit_code,
+                behaviours,
+                uncaptured: run.result.uncaptured,
+                payloads: run.result.payloads,
+                downloads: run.result.downloads,
+                unanswered: run.result.unanswered,
+            },
+        });
+    }
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -313,5 +491,62 @@ mod tests {
     fn a_quiet_project_needs_no_secret_test() {
         let found = concluded(&[p("a")], |_, _| vec![]);
         assert_eq!(found, Conclusions::default());
+    }
+
+    fn saved_from(runs: &[Record]) -> Vec<SavedRecord> {
+        runs.iter()
+            .map(|r| SavedRecord {
+                stage: r.stage,
+                enabled: r.enabled.clone(),
+                secrets: SavedSecrets { values: r.secrets.values().iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect() },
+                result: r.result.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compact_run_logs_round_trip_and_shrink_repeated_data() {
+        let [a, b] = Secrets::pair();
+        let common: BTreeSet<Behaviour> = (0..100).map(|n| Behaviour::Read(format!("/usr/lib/common/file-{n}"))).collect();
+        let mut runs = Vec::new();
+        for i in 0..10 {
+            let mut behaviours = common.clone();
+            behaviours.insert(Behaviour::Connect(format!("host-{i}.test")));
+            let result = RunResult {
+                completed: i != 9,
+                problem: (i == 9).then(|| "timed out".into()),
+                exit_code: (i != 9).then_some(0),
+                behaviours: if i == 9 { BTreeSet::new() } else { behaviours },
+                uncaptured: i == 3,
+                payloads: BTreeMap::from([("x.test".into(), vec![b"hello".to_vec()])]),
+                downloads: BTreeSet::from(["https://example.test/a.tgz".into()]),
+                unanswered: BTreeSet::from(["u.test".into()]),
+            };
+            runs.push(Record {
+                stage: if i < 5 { Stage::Baseline } else { Stage::Confirm },
+                enabled: Factors::from([p("pkg")]),
+                secrets: if i < 8 { a.clone() } else { b.clone() },
+                result,
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("log.json");
+        write_runs(&file, &runs).unwrap();
+        let compact = std::fs::read(&file).unwrap();
+        let pretty = serde_json::to_vec_pretty(&runs).unwrap();
+        assert!(compact.len() * 4 < pretty.len(), "compact {} vs pretty {}", compact.len(), pretty.len());
+        assert_eq!(decode_runs(&compact).unwrap(), saved_from(&runs));
+        assert_eq!(decode_runs(&pretty).unwrap(), saved_from(&runs));
+
+        write_runs(&file, &[]).unwrap();
+        assert!(decode_runs(&std::fs::read(&file).unwrap()).unwrap().is_empty());
+        assert!(decode_runs(b"[]").unwrap().is_empty());
+
+        let one = &runs[..1];
+        write_runs(&file, one).unwrap();
+        assert_eq!(decode_runs(&std::fs::read(&file).unwrap()).unwrap(), saved_from(one));
+
+        assert!(decode_runs(br#"{"format":99,"behaviours":[],"secrets":[],"runs":[]}"#).is_err());
+        assert!(decode_runs(br#"{"format":2,"behaviours":[],"common":[0],"secrets":[],"runs":[]}"#).is_err());
     }
 }

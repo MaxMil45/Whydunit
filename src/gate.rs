@@ -209,7 +209,7 @@ pub fn run_scenario(runner: &dyn Runner, download: &Download, folder: &Path, log
     };
     let error = outcome.err().map(|e| format!("{e:#}"));
     let runs = recorder.into_runs();
-    fs::write(log, serde_json::to_vec_pretty(&runs)?)?;
+    crate::conclude::write_runs(log, &runs)?;
 
     let mut score = score(&expected, &conclusions);
     score.correct &= error.is_none();

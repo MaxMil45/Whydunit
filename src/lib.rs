@@ -12,6 +12,7 @@ pub mod pattern;
 pub mod policy;
 pub mod receipt;
 pub mod replay;
+pub mod runs;
 pub mod search;
 pub mod secrets;
 pub mod strace;

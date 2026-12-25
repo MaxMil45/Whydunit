@@ -49,6 +49,10 @@ impl Secrets {
         self.values.keys().copied()
     }
 
+    pub fn values(&self) -> &BTreeMap<&'static str, Vec<String>> {
+        &self.values
+    }
+
     /// The same set, with one secret taken from another set.
     #[must_use]
     pub fn with(&self, name: &'static str, other: &Self) -> Self {

@@ -15,11 +15,41 @@ fn says_when_docker_is_not_running() {
 
 #[test]
 fn explains_usage() {
-    for args in [&[][..], &["nope"], &["gate", "--only"], &["npm", "--json"], &["npm", "a", "b"], &["npm", "--nope"]] {
+    for args in [&[][..], &["nope"], &["gate", "--only"], &["runs", "delete"], &["npm", "--json"], &["npm", "a", "b"], &["npm", "--nope"]] {
         let (code, message) = whydunit(args);
         assert_eq!(code, Some(2));
         assert!(message.contains("Usage: whydunit npm [folder]"), "{message}");
     }
+}
+
+#[test]
+fn runs_lists_and_deletes_without_docker() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("runs/123");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("case.json"), "[]").unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_whydunit"))
+            .args(args)
+            .current_dir(dir.path())
+            .env("PATH", "")
+            .output()
+            .unwrap()
+    };
+    let listed = run(&["runs"]);
+    assert_eq!(listed.status.code(), Some(0));
+    let out = String::from_utf8(listed.stdout).unwrap();
+    assert!(out.contains("123") && out.contains("1 files"), "{out}");
+
+    let refused = run(&["runs", "delete", "../escape"]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(folder.exists());
+
+    let deleted = run(&["runs", "delete", "123"]);
+    assert_eq!(deleted.status.code(), Some(0));
+    assert!(!folder.exists());
+    assert!(String::from_utf8(run(&["runs"]).stdout).unwrap().contains("No saved run folders."));
 }
 
 #[test]
