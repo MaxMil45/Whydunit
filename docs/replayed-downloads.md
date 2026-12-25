@@ -30,6 +30,10 @@ the header files that native code is compiled against, because the image already
 Sending a token to the service it belongs to is what those two programs are meant to do. The report
 says that it happens, not that it is wrong. [All 11 records](installs/replay.jsonl).
 
+All 11 were measured twice, with the same outcome, except `cypress`. Its second measurement ran out of
+time, so its record is from the first. The only checks added in between were for traffic that cannot be
+read, so that one doubt was not tested on `cypress`.
+
 `--allow-downloads` existed before, but the study did not use it. On two of these it was compared
 with the new version. It failed on `@vscode/ripgrep`. It explained `keytar`, but left out the read
 of `~/.npmrc` without a word.
@@ -94,7 +98,7 @@ code it downloads leaks.
 
 ## What it costs
 
-Recording takes 12 to 18 more runs. The nine took between 2.4 and 22 minutes each, on a laptop that was
+Recording takes 12 to 18 more runs. The nine took between 2 and 22 minutes each, on a laptop that was
 sometimes measuring two at once. Every file is downloaded twice, about 400 MB for Cypress.
 
 ## Ways to fool it
