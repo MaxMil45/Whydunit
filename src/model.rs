@@ -78,6 +78,9 @@ pub struct RunResult {
     #[serde(default)]
     pub problem: Option<String>,
     pub exit_code: Option<i32>,
+    /// Sanitised tail of the install's output, kept only when a run fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
     pub behaviours: BTreeSet<Behaviour>,
     /// True when something was sent that the fake internet could not record.
     #[serde(default)]

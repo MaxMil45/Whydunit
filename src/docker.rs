@@ -17,10 +17,11 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    thread::sleep,
+    thread::{self, sleep},
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
@@ -31,6 +32,14 @@ const FETCH_LIMIT: Duration = Duration::from_secs(600);
 /// Nothing else is copied, so tokens in `.npmrc` or `.env` stay on the host.
 const PROJECT_FILES: [&str; 2] = ["package.json", "package-lock.json"];
 const MAX_EVIDENCE_FILE: u64 = 64 * 1024 * 1024;
+/// Bound what is read from a failing container, since the package controls its output.
+const MAX_LOG_LINES: &str = "100";
+const MAX_RAW_OUTPUT: usize = 64 * 1024;
+const MAX_DRAIN_OUTPUT: u64 = 16 * 1024 * 1024;
+const MAX_OUTPUT_LINES: usize = 15;
+const MAX_OUTPUT_CHARS: usize = 1200;
+const MAX_LINE_CHARS: usize = 300;
+const NPM_LOG_NOTE: &str = "npm error A complete log of this run can be found in:";
 const POLL: Duration = Duration::from_millis(50);
 /// Docker sometimes fails for a moment, which should not waste an hour of experiments.
 const ATTEMPTS: usize = 3;
@@ -331,7 +340,11 @@ impl DockerRunner {
             // Only the code under test talks to it, so this is its doing and may happen again.
             return Ok(RunResult { problem: Some("it brought down the fake internet".into()), ..Default::default() });
         }
-        collect(&output, events, user_of(spec))
+        let mut result = collect(&output, events, user_of(spec))?;
+        if result.exit_code != Some(0) {
+            result.output = target.tail_output();
+        }
+        Ok(result)
     }
 }
 
@@ -401,6 +414,30 @@ impl Container<'_> {
             .lines()
             .map(|line| serde_json::from_str(line).with_context(|| format!("unexpected sink output: {line}")))
             .collect()
+    }
+
+    /// Reads a bounded tail of the container's stdout and stderr after it exits.
+    /// Failures here leave the main error intact.
+    fn tail_output(&self) -> Option<String> {
+        let mut child = Command::new(&self.runner.program)
+            .args(["logs", "--tail", MAX_LOG_LINES, &self.name])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let stdout = child.stdout.take()?;
+        let stderr = child.stderr.take()?;
+        let stop = AtomicBool::new(false);
+        let ((out, out_cut), (err, err_cut)) = thread::scope(|scope| {
+            let out = scope.spawn(|| read_stream_tail(stdout, &stop));
+            let err = scope.spawn(|| read_stream_tail(stderr, &stop));
+            (out.join().unwrap_or_default(), err.join().unwrap_or_default())
+        });
+        if stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        clean_install_output_bytes(&out, out_cut, &err, err_cut)
     }
 
     /// Returns false if the container is still running when time runs out.
@@ -505,6 +542,219 @@ fn rename_home<'a>(text: &'a str, a: &str, b: &str) -> Cow<'a, str> {
         renamed.extend(["/home/", user, rest]);
     }
     renamed.into()
+}
+
+fn read_stream_tail(mut reader: impl Read, stop: &AtomicBool) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    let mut total = 0u64;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n as u64;
+                kept.extend_from_slice(&buf[..n]);
+                if kept.len() > MAX_RAW_OUTPUT * 2 {
+                    let drop_n = kept.len() - MAX_RAW_OUTPUT;
+                    kept.drain(..drop_n);
+                    truncated = true;
+                }
+                if total >= MAX_DRAIN_OUTPUT {
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if kept.len() > MAX_RAW_OUTPUT {
+        let drop_n = kept.len() - MAX_RAW_OUTPUT;
+        kept.drain(..drop_n);
+        truncated = true;
+    }
+    (kept, truncated)
+}
+
+/// Cleans and bounds hostile stdout/stderr bytes from a failing install.
+pub fn clean_install_output(stdout: &[u8], stderr: &[u8]) -> Option<String> {
+    clean_install_output_bytes(stdout, false, stderr, false)
+}
+
+fn clean_install_output_bytes(stdout: &[u8], stdout_cut: bool, stderr: &[u8], stderr_cut: bool) -> Option<String> {
+    let mut lines = clean_lines(&decode_tail(stdout, stdout_cut));
+    lines.extend(clean_lines(&decode_tail(stderr, stderr_cut)));
+    if lines.is_empty() {
+        return None;
+    }
+    let useful: Vec<String> = lines.iter().filter(|line| !line.starts_with(NPM_LOG_NOTE)).cloned().collect();
+    let lines = if useful.is_empty() { lines } else { useful };
+    let start = lines.len().saturating_sub(MAX_OUTPUT_LINES);
+    let mut tail: Vec<String> = lines[start..].iter().map(|line| truncate_tail(line, MAX_LINE_CHARS)).collect();
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    let mut cut = start > 0;
+    for line in tail.drain(..).rev() {
+        let sep = usize::from(!kept.is_empty());
+        let len = line.chars().count();
+        if !kept.is_empty() && used + sep + len > MAX_OUTPUT_CHARS {
+            cut = true;
+            break;
+        }
+        let line = if used + sep + len > MAX_OUTPUT_CHARS {
+            cut = true;
+            truncate_tail(&line, MAX_OUTPUT_CHARS.saturating_sub(sep + used))
+        } else {
+            line
+        };
+        used += sep + line.chars().count();
+        kept.push(line);
+    }
+    kept.reverse();
+    let mut joined = kept.join("\n");
+    if cut && !joined.starts_with("...") {
+        if joined.chars().count() + 3 <= MAX_OUTPUT_CHARS {
+            joined.insert_str(0, "...");
+        } else {
+            let keep = MAX_OUTPUT_CHARS.saturating_sub(3);
+            let chars: Vec<char> = joined.chars().collect();
+            let rest: String = chars[chars.len().saturating_sub(keep)..].iter().collect();
+            joined = format!("...{rest}");
+        }
+    }
+    Some(joined)
+}
+
+fn decode_tail(raw: &[u8], truncated: bool) -> Cow<'_, str> {
+    let mut start = 0;
+    if truncated {
+        // Skip a partial UTF-8 character left when the front of the buffer was dropped.
+        while start < raw.len() && start < 3 && (raw[start] & 0b1100_0000) == 0b1000_0000 {
+            start += 1;
+        }
+    }
+    String::from_utf8_lossy(&raw[start..])
+}
+
+fn strip_escape_sequences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    skip_csi(&mut chars);
+                }
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    skip_string_sequence(&mut chars);
+                }
+                Some(next) if (' '..='/').contains(&next) => {
+                    chars.next();
+                    while let Some(&ch) = chars.peek() {
+                        if !(' '..='~').contains(&ch) {
+                            break;
+                        }
+                        chars.next();
+                        if ('0'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(next) if ('0'..='~').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\u{9b}' => skip_csi(&mut chars),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_string_sequence(&mut chars),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(&next) = chars.peek() {
+        if !(' '..='~').contains(&next) {
+            break;
+        }
+        chars.next();
+        if ('@'..='~').contains(&next) {
+            break;
+        }
+    }
+}
+
+fn skip_string_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(&ch) = chars.peek() {
+        if matches!(ch, '\n' | '\r') {
+            break;
+        }
+        chars.next();
+        if ch == '\x07' || ch == '\u{9c}' {
+            break;
+        }
+        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+        )
+}
+
+fn clean_lines(text: &str) -> Vec<String> {
+    let stripped = strip_escape_sequences(text);
+    let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
+        .split('\n')
+        .map(|line| {
+            let cleaned: String = line
+                .chars()
+                .filter_map(|c| {
+                    if c == '\t' {
+                        Some(' ')
+                    } else if is_hidden(c) {
+                        None
+                    } else {
+                        Some(c)
+                    }
+                })
+                .collect();
+            cleaned.trim().to_owned()
+        })
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+fn truncate_tail(line: &str, max_chars: usize) -> String {
+    let count = line.chars().count();
+    if count <= max_chars {
+        return line.to_owned();
+    }
+    if max_chars <= 3 {
+        return line.chars().skip(count.saturating_sub(max_chars)).collect();
+    }
+    let tail: String = line.chars().skip(count - (max_chars - 3)).collect();
+    format!("...{tail}")
 }
 
 /// Reads the evidence. Only the tracer can write to this folder, so anything missing or
@@ -713,5 +963,87 @@ mod tests {
             Behaviour::Delete("/home/alex/a".into()),
         ];
         assert_eq!(result.behaviours, BTreeSet::from(expected));
+    }
+
+    #[test]
+    fn install_output_handles_empty_and_noise_only() {
+        assert_eq!(clean_install_output(b"", b""), None);
+        assert_eq!(clean_install_output("  \n\r\t\x1b[31m\x1b[0m\u{202e}  ".as_bytes(), b"\x07\x08"), None);
+        let note = b"npm error A complete log of this run can be found in: /home/node/.npm/_logs/x.log";
+        assert_eq!(clean_install_output(b"", note).as_deref(), Some("npm error A complete log of this run can be found in: /home/node/.npm/_logs/x.log"));
+        let mixed = format!("npm error code 1\n{}\n", String::from_utf8_lossy(note));
+        assert_eq!(clean_install_output(b"", mixed.as_bytes()).as_deref(), Some("npm error code 1"));
+    }
+
+    #[test]
+    fn install_output_combines_stdout_and_stderr_keeping_the_end() {
+        let out = clean_install_output(b"missing python3\n", b"npm error code 1\nnpm error command failed\n").unwrap();
+        assert_eq!(out, "missing python3\nnpm error code 1\nnpm error command failed");
+    }
+
+    #[test]
+    fn install_output_strips_escape_control_and_bidi_characters() {
+        let hostile = concat!(
+            "\x1b[31mError\x1b[0m: ",
+            "\x1b]0;fake title\x07",
+            "\x1b]8;;https://evil.test\x1b\\click\x1b]8;;\x1b\\",
+            "\u{9b}32mgreen\u{9b}0m",
+            "\u{9d}osc\u{9c}",
+            "\x1b(B",
+            " \u{202e}elbat\u{202c}\u{2066}\u{2069}\u{200e}\u{200f}\u{061c}\u{feff}\u{00ad}",
+            "\tline\rFAKE OVERWRITE\n",
+            "\x1b[999\nreal tail\n",
+            "\x1b]0;unterminated\nkept line",
+        );
+        let cleaned = clean_install_output(b"", hostile.as_bytes()).unwrap();
+        assert_eq!(cleaned, "Error: clickgreen elbat line\nFAKE OVERWRITE\nreal tail\nkept line");
+        for ch in cleaned.chars() {
+            assert!(ch == '\n' || !is_hidden(ch), "leaked hidden char {ch:?} in {cleaned:?}");
+        }
+    }
+
+    #[test]
+    fn install_output_handles_invalid_and_truncated_utf8() {
+        let cleaned = clean_install_output(b"", b"err: \xff\xfe bad \xe9").unwrap();
+        assert_eq!(cleaned, "err: \u{fffd}\u{fffd} bad \u{fffd}");
+        // Leading continuation bytes from a cut buffer are dropped cleanly.
+        let cut = clean_install_output_bytes(b"", false, b"\x9f\x82ok", true).unwrap();
+        assert_eq!(cut, "ok");
+        // Small non-truncated input still shows invalid bytes visibly as replacement chars.
+        let uncut = clean_install_output_bytes(b"", false, b"\x80bad", false).unwrap();
+        assert_eq!(uncut, "\u{fffd}bad");
+    }
+
+    #[test]
+    fn install_output_limits_lines_and_total_length_keeping_the_end() {
+        let many: String = (0..40).map(|i| format!("line-{i:02}\n")).collect();
+        let cleaned = clean_install_output(b"", many.as_bytes()).unwrap();
+        assert!(cleaned.starts_with("...line-25\n") && cleaned.ends_with("line-39"), "{cleaned}");
+        assert_eq!(cleaned.lines().count(), MAX_OUTPUT_LINES);
+
+        let long_line = format!("{}END_MARKER", "x".repeat(5_000));
+        let cleaned = clean_install_output(b"", long_line.as_bytes()).unwrap();
+        assert!(cleaned.starts_with("...") && cleaned.ends_with("END_MARKER"), "{cleaned}");
+        assert_eq!(cleaned.chars().count(), MAX_LINE_CHARS);
+
+        let wide_many: String = (0..10).map(|i| format!("{}-end-{i}\n", "a".repeat(400))).collect();
+        let cleaned = clean_install_output(b"", wide_many.as_bytes()).unwrap();
+        assert!(cleaned.chars().count() <= MAX_OUTPUT_CHARS, "{}", cleaned.chars().count());
+        assert!(cleaned.starts_with("...") && !cleaned.starts_with("......"), "{cleaned}");
+        assert!(cleaned.ends_with("-end-9"), "{cleaned}");
+
+        // Streaming tail reader keeps only the tail bytes of a huge stream.
+        let huge = format!("{}{}", "z".repeat(MAX_RAW_OUTPUT * 3), "LAST_BYTES");
+        let stop = AtomicBool::new(false);
+        let (tail, cut) = read_stream_tail(huge.as_bytes(), &stop);
+        assert!(cut && tail.len() == MAX_RAW_OUTPUT && tail.ends_with(b"LAST_BYTES"));
+        assert!(!stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn clean_install_output_is_idempotent() {
+        let first = clean_install_output(b"out\n", b"\x1b[31merr\x1b[0m\nsecond").unwrap();
+        let second = clean_install_output(b"", first.as_bytes()).unwrap();
+        assert_eq!(first, second);
     }
 }

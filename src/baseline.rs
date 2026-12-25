@@ -121,7 +121,8 @@ impl Baseline {
         let old = &self.conclusions;
         let mut previous: BTreeMap<_, _> = old.findings.iter().map(|f| (&f.behaviour, f)).collect();
         let mut result = Comparison {
-            new_untested: current.untested.is_some() && current.untested != old.untested,
+            new_untested: current.untested.is_some()
+                && untested_reason(current.untested.as_deref()) != untested_reason(old.untested.as_deref()),
             new_unsettled: current.unsettled.difference(&old.unsettled).cloned().collect(),
             ..Default::default()
         };
@@ -152,6 +153,10 @@ impl Baseline {
         }
         result
     }
+}
+
+fn untested_reason(reason: Option<&str>) -> Option<&str> {
+    reason.map(|text| text.split_once(crate::verdict::INSTALL_OUTPUT_LABEL).map_or(text, |(head, _)| head.trim_end()))
 }
 
 fn same_cause(before: &Finding, now: &Finding) -> bool {
@@ -280,6 +285,10 @@ mod tests {
         assert!(baseline.compare(&[], &changed).fails());
         baseline.conclusions = changed.clone();
         assert!(!baseline.compare(&[], &changed).fails());
+        // Hostile or changing install output must not turn an unchanged untested reason into a failure.
+        let mut with_output = changed.clone();
+        with_output.untested = Some(format!("date test failed {}dynamic error 123", crate::verdict::INSTALL_OUTPUT_LABEL));
+        assert!(!baseline.compare(&[], &with_output).fails());
         changed.unsettled.insert("x.test: changed".into());
         assert!(baseline.compare(&[], &changed).fails());
         baseline.conclusions = changed.clone();
