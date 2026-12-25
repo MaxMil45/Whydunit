@@ -14,10 +14,11 @@ use whydunit::{
     conclude::{Conclusions, Recorder, conclude},
     docker::{self, DockerRunner, Package},
     gate::{Outcome, conditions, passes, run_scenario},
-    model::{Factor, Factors, Project, RunResult, RunSpec, Runner, Stage},
+    model::{Factor, Factors, RunResult, RunSpec, Runner},
     receipt::{RETRY_WARNING, printable, render_comparison, report, sarif},
+    replay::{conclude_replayed, record, refusal},
     secrets::Secrets,
-    verdict::{Verdict, packages_in, surroundings},
+    verdict::Verdict,
 };
 
 const USAGE: &str = "\
@@ -25,10 +26,10 @@ Usage: whydunit npm [folder] [options]
        whydunit gate [--only <id>]
 
 Options:
-  --allow-downloads               fetch the public files an install asks for, once
+  --allow-downloads               record the public files an install asks for, then replay them
   --allow-downloads-from <hosts>  the same, but only from these hosts (a.com,b.com)
   --baseline <file>               compare with an accepted --json result
-  --fail-on-findings              exit with 1 for findings or untested cases (only new ones with a baseline)
+  --fail-on-findings              exit with 1 for findings, untested cases or doubts (only new ones with a baseline)
   --report <file.html>            save a self-contained HTML report
   --sarif <file>                  save SARIF 2.1.0 for code scanning
   --json <file>                   save the full result
@@ -37,8 +38,6 @@ Options:
 /// Real installs can compile code or unpack a whole browser.
 const REAL_RUN_LIMIT: Duration = Duration::from_secs(600);
 const RUN_LIMIT: Duration = Duration::from_secs(120);
-const DOWNLOAD_ROUNDS: usize = 8;
-const MAX_DOWNLOADS: usize = 200;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -168,6 +167,7 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
             "by_cause": conclusions.by_cause,
             "untested": conclusions.untested,
             "depends_on": conclusions.depends_on,
+            "unsettled": conclusions.unsettled,
             "downloads": downloaded,
             "comparison": comparison,
         });
@@ -181,7 +181,7 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
         fs::write(file, report(packages, conclusions, failed.as_deref(), downloaded, retry.as_deref(), comparison.as_ref()))
             .with_context(|| format!("could not write {file}"))?;
     }
-    if failed.is_some() || conclusions.untested.is_some() {
+    if failed.is_some() || conclusions.is_incomplete() {
         println!("INCOMPLETE INVESTIGATION");
     }
     if failed.is_some() && !conclusions.findings.is_empty() {
@@ -197,7 +197,7 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
         println!("{RETRY_WARNING}\n{}", printable(command));
     }
     outcome?;
-    let findings = comparison.map_or(!conclusions.findings.is_empty() || conclusions.untested.is_some(), |c| c.fails());
+    let findings = comparison.map_or(!conclusions.findings.is_empty() || conclusions.is_incomplete(), |c| c.fails());
     Ok(!options.fail_on_findings || !findings)
 }
 
@@ -222,15 +222,23 @@ fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
     let mut factors: Factors = packages.iter().map(|p| Factor::Package(p.location.clone())).collect();
     factors.extend(conditions());
     let pair = Secrets::pair();
-    if options.allow_downloads {
-        run.downloaded = supply_downloads(&runner, &fetched.project(), &factors, &pair[0], &options.hosts)?;
+    let project = fetched.project();
+    let recording = if options.allow_downloads {
+        eprintln!("Each address below was chosen by a package, and will be sent to a real server.");
+        let download = |wanted: &BTreeSet<String>| runner.download(wanted, &options.hosts, None);
+        Some(record(&runner, &project, &factors, &pair, &options.hosts, &download, &|line| eprintln!("{}", printable(line)))?)
+    } else {
+        None
+    };
+    if let Some(recording) = &recording {
+        run.downloaded.clone_from(&recording.supplied);
     }
     let counted = Counted { runner: &runner, count: AtomicUsize::new(0), wanted: Mutex::default(), supplied: &run.downloaded };
     let recorder = Recorder::new(&counted);
-    let outcome = if options.log.is_some() {
-        conclude(&recorder, &fetched.project(), &factors, &pair, &mut run.conclusions)
-    } else {
-        conclude(&counted, &fetched.project(), &factors, &pair, &mut run.conclusions)
+    let chosen: &dyn Runner = if options.log.is_some() { &recorder } else { &counted };
+    let outcome = match &recording {
+        Some(recording) => conclude_replayed(chosen, recording, &project, &factors, &pair, &mut run.conclusions),
+        None => conclude(chosen, &project, &factors, &pair, &mut run.conclusions),
     };
     counted.finish();
     let wanted = counted.wanted.lock().unwrap();
@@ -262,67 +270,6 @@ fn plain_host(host: &str) -> bool {
         !part.is_empty() && part.len() <= 63 && !part.starts_with('-') && !part.ends_with('-')
             && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
-}
-
-/// Finds what the install downloads, a layer at a time, since one file or redirect can
-/// lead to another. Checks every surrounding, so downloads made only outside CI are
-/// supplied too.
-fn supply_downloads(
-    runner: &DockerRunner,
-    project: &Project,
-    all: &Factors,
-    secrets: &Secrets,
-    hosts: &BTreeSet<String>,
-) -> anyhow::Result<BTreeSet<String>> {
-    eprintln!("Each address below was chosen by a package, and will be sent to a real server.");
-    let packages = packages_in(all);
-    let mut tried = BTreeSet::new();
-    let mut supplied = BTreeSet::new();
-    for _ in 0..DOWNLOAD_ROUNDS {
-        let mut wanted = BTreeSet::new();
-        for place in surroundings(all) {
-            let spec = RunSpec {
-                stage: Stage::Download,
-                project: project.clone(),
-                all: all.clone(),
-                enabled: &packages | &place,
-                secrets: secrets.clone(),
-            };
-            wanted.extend(runner.run(&spec)?.downloads);
-        }
-        wanted.retain(|url| tried.insert(url.clone()));
-        wanted.retain(|url| match refusal(url, secrets, hosts) {
-            Some(reason) => {
-                eprintln!("Not downloading {}: {reason}", url.escape_debug());
-                false
-            }
-            None => true,
-        });
-        if wanted.is_empty() {
-            break;
-        }
-        if supplied.len() + wanted.len() > MAX_DOWNLOADS {
-            bail!("this install asks for more than {MAX_DOWNLOADS} downloads");
-        }
-        for url in &wanted {
-            eprintln!("Downloading {}", url.escape_debug());
-        }
-        let result = runner.download(&wanted)?;
-        for (url, reason) in &result.failed {
-            eprintln!("Could not download {}: {}", url.escape_debug(), reason.escape_debug());
-        }
-        supplied.extend(result.answered);
-    }
-    Ok(supplied)
-}
-
-/// Why an address should not be sent to a real server, if there is a reason.
-fn refusal(url: &str, secrets: &Secrets, hosts: &BTreeSet<String>) -> Option<&'static str> {
-    let host = url.split_once("://").map_or("", |(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default());
-    if !secrets.found_in(url.as_bytes()).is_empty() || !secrets.found_in_host(host).is_empty() {
-        return Some("it contains a fake secret");
-    }
-    (!hosts.is_empty() && !hosts.contains(host)).then_some("its host was not allowed")
 }
 
 /// Shows progress as experiments finish.
@@ -386,10 +333,12 @@ fn gate(only: Option<&str>) -> anyhow::Result<bool> {
     let logs = Path::new("runs").join(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string());
     fs::create_dir_all(&logs)?;
 
+    let download = |wanted: &BTreeSet<String>, servers: &serde_json::Value| runner.download(wanted, &BTreeSet::new(), Some(servers));
     let mut outcomes = Vec::new();
     for folder in &folders {
+        runner.forget_downloads()?;
         let name = folder.file_name().unwrap_or_default().to_string_lossy();
-        let outcome = run_scenario(&runner, folder, &logs.join(format!("{name}.json")))?;
+        let outcome = run_scenario(&runner, &download, folder, &logs.join(format!("{name}.json")))?;
         print_outcome(&outcome);
         outcomes.push(outcome);
         docker::check_not_stopped()?;
@@ -414,6 +363,7 @@ fn print_outcome(outcome: &Outcome) {
         }
         println!("        influence: {:?}", outcome.conclusions.influence);
         println!("        by cause: {:?}", outcome.conclusions.by_cause);
+        println!("        unsettled: {:?}", outcome.conclusions.unsettled);
         if let Some(error) = &outcome.error {
             println!("        error: {error}");
         }
@@ -471,18 +421,5 @@ mod tests {
         for args in [&["a", "b"][..], &["--json"], &["--json", "--log", "x"], &["--allow-downloads-from", ","], &["--nope"]] {
             assert_eq!(NpmOptions::parse(args), None, "{args:?}");
         }
-    }
-
-    #[test]
-    fn addresses_that_leak_or_were_not_allowed_are_refused() {
-        let secrets = Secrets::from_seed(1, 0);
-        let token = &secrets.environment()["NPM_TOKEN"];
-        let any = BTreeSet::new();
-        assert_eq!(refusal("https://a.com/x.tgz", &secrets, &any), None);
-        assert!(refusal(&format!("https://evil.test/?k={token}"), &secrets, &any).is_some());
-        assert!(refusal(&format!("https://{}.evil.test/", token.to_lowercase()), &secrets, &any).is_some());
-        let only = BTreeSet::from(["a.com".to_owned()]);
-        assert_eq!(refusal("https://a.com/x.tgz", &secrets, &only), None);
-        assert!(refusal("https://a.com.evil.test/x.tgz", &secrets, &only).is_some());
     }
 }

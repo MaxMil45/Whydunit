@@ -78,7 +78,7 @@ enum SinkEvent {
     /// Traffic arrived that could not be read.
     Unread,
     Dns { host: String },
-    Http { host: String, method: String, url: String, request_b64: String },
+    Http { host: String, method: String, url: String, replayed: bool, request_b64: String },
 }
 
 #[derive(Deserialize)]
@@ -184,25 +184,39 @@ impl DockerRunner {
         Ok(Fetched { runner: self, image, packages })
     }
 
-    /// Fetches public files once, so that every later run is given the same copy.
-    /// No headers or bodies are passed on.
-    pub fn download(&self, wanted: &BTreeSet<String>) -> anyhow::Result<Downloaded> {
+    /// Fetches public files, so that every later run is given the same copy, and asks for
+    /// each again to see whether it stays the same. Nothing the install sent is passed on
+    /// except the address. Redirects are followed only to `hosts`, unless that is empty.
+    /// `servers` stands in for the real internet in the planted cases.
+    pub fn download(&self, wanted: &BTreeSet<String>, hosts: &BTreeSet<String>, servers: Option<&serde_json::Value>) -> anyhow::Result<Downloaded> {
         let store = self.settings.path().join(DOWNLOADS);
         let batch = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
-        let container = self.create(image::tag(), "download", &REAL_INTERNET, "/opt/whydunit/download.js", FETCH_LIMIT)?;
+        let offline = [&REAL_INTERNET[..], &["--network", "none"]].concat();
+        let options = if servers.is_some() { &offline } else { &REAL_INTERNET[..] };
+        let container = self.create(image::tag(), "download", options, "/opt/whydunit/download.js", FETCH_LIMIT)?;
         let folder = tempfile::tempdir()?;
-        let list = folder.path().join("urls.json");
-        fs::write(&list, serde_json::to_vec(wanted)?)?;
-        self.docker(&["cp", path(&list)?, &format!("{}:/input/urls.json", container.name)])?;
+        let list = folder.path().join("wanted.json");
+        fs::write(&list, serde_json::json!({ "urls": wanted, "hosts": hosts, "servers": servers }).to_string())?;
+        self.docker(&["cp", path(&list)?, &format!("{}:/input/wanted.json", container.name)])?;
         container.start()?;
         if !container.finishes_within(FETCH_LIMIT)? {
             bail!("a download took too long");
         }
         self.docker(&["cp", &format!("{}:/files", container.name), path(&store.join(&batch))?])?;
-        let index = fs::read(store.join(&batch).join("index.json")).context("the download step failed")?;
-        let answered: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&index)?;
-        let failed = serde_json::from_slice(&fs::read(store.join(&batch).join("failed.json"))?)?;
-        Ok(Downloaded { answered: answered.into_keys().collect(), failed })
+        let result = fs::read(store.join(&batch).join("result.json"));
+        if result.is_err() {
+            // The fake internet reads every folder here, so leave none without a list.
+            fs::remove_dir_all(store.join(&batch))?;
+        }
+        let Index { index, failed, changed } = serde_json::from_slice(&result.context("the download step failed")?)?;
+        Ok(Downloaded { answered: index.into_keys().collect(), failed, changed })
+    }
+
+    /// Later runs get no replayed downloads until there are new ones.
+    pub fn forget_downloads(&self) -> anyhow::Result<()> {
+        let store = self.settings.path().join(DOWNLOADS);
+        fs::remove_dir_all(&store)?;
+        Ok(fs::create_dir(store)?)
     }
 
     fn run_once(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
@@ -259,10 +273,21 @@ impl DockerRunner {
 }
 
 /// What came of the addresses that an install asked for.
+#[derive(Debug, Default)]
 pub struct Downloaded {
+    /// Includes the addresses that these redirected to.
     pub answered: BTreeSet<String>,
     /// Why each of the others was not fetched.
     pub failed: BTreeMap<String, String>,
+    /// Those that were not answered in the same way twice.
+    pub changed: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+struct Index {
+    index: BTreeMap<String, serde_json::Value>,
+    failed: BTreeMap<String, String>,
+    changed: BTreeSet<String>,
 }
 
 /// A package that runs code when it is installed.
@@ -470,7 +495,10 @@ fn collect(output: &Path, events: Vec<SinkEvent>, user: &str) -> anyhow::Result<
             SinkEvent::Dns { host } => {
                 result.behaviours.insert(normalise(Behaviour::Connect(host)));
             }
-            SinkEvent::Http { host, method, url, request_b64 } => {
+            SinkEvent::Http { host, method, url, replayed, request_b64 } => {
+                if !replayed {
+                    result.unanswered.insert(host.clone());
+                }
                 if matches!(method.as_str(), "GET" | "HEAD") && !url.is_empty() {
                     result.downloads.insert(url);
                 }
@@ -548,6 +576,7 @@ mod tests {
             host: "x.test".into(),
             method: method.into(),
             url: url.into(),
+            replayed: false,
             request_b64: STANDARD.encode("hi"),
         };
         let events = vec![http("GET", "https://x.test/a"), http("HEAD", "https://x.test/b"), http("POST", "https://x.test/c"), http("GET", "")];

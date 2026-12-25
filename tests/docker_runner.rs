@@ -363,9 +363,10 @@ fn real_downloads_are_replayed_offline() {
     let refused = ["http://example.com/", "https://127.0.0.1/", "https://localhost/", "https://192.168.0.1/", "https://[::1]/", "https://:secret@example.com/"];
     let mut wanted = before.downloads;
     wanted.extend(refused.map(String::from));
-    let result = runner.download(&wanted).unwrap();
+    let result = runner.download(&wanted, &BTreeSet::new(), None).unwrap();
     assert_eq!(result.answered, BTreeSet::from([url.to_owned()]));
     assert_eq!(result.failed.len(), refused.len());
+    assert!(result.changed.is_empty());
     assert_eq!(runner.run(&spec(tree.path(), true)).unwrap().exit_code, Some(0));
 }
 

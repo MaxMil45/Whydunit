@@ -23,6 +23,7 @@ pub const RETRY_WARNING: &str = "A missing download may have stopped the install
 const LIMITS: &str = "This covers one tested setup: Linux, a fake internet, fake secrets, \
                       two dates and two usernames. \
                       It does not mean a package is safe. The project's own install scripts are not run.";
+const UNSETTLED: &str = "Downloads were replayed, and a real install might do something else. No package is cleared.";
 /// Five or more writes or deletes inside one folder are shown as a single line.
 const GROUP_THRESHOLD: usize = 5;
 
@@ -45,6 +46,9 @@ fn summary(packages: &[Package], conclusions: &Conclusions) -> String {
     let findings = &conclusions.findings;
     if packages.is_empty() {
         return "No package runs code during install.".into();
+    }
+    if findings.is_empty() && !conclusions.unsettled.is_empty() {
+        return "No reportable behaviour was confirmed, but the replayed downloads leave this unresolved.".into();
     }
     if findings.is_empty() {
         return "No reportable behaviour seen.".into();
@@ -85,6 +89,7 @@ fn changes(comparison: &Comparison) -> Vec<String> {
     if comparison.new_untested {
         lines.push("NEW untested conditions".into());
     }
+    lines.extend(comparison.new_unsettled.iter().map(|doubt| format!("NEW doubt  {doubt}")));
     for behaviour in &comparison.gone {
         let (verb, what) = action(behaviour);
         lines.push(format!("GONE  {verb}  {what}"));
@@ -143,12 +148,18 @@ fn write_receipt(text: &mut String, packages: &[Package], conclusions: &Conclusi
     if unexplained > 0 {
         let (noun, verb) = if unexplained == 1 { ("behaviour", "has") } else { ("behaviours", "have") };
         writeln!(text, "{unexplained} {noun} {verb} no proven cause, so no package is cleared of them.")?;
-    } else if !quiet.is_empty() {
+    } else if !quiet.is_empty() && conclusions.unsettled.is_empty() {
         let noun = if quiet.len() == 1 { "package" } else { "packages" };
         writeln!(text, "No reportable behaviour linked to {} {noun}: {}", quiet.len(), quiet.join(", "))?;
     }
     if let Some(reason) = &conclusions.untested {
         writeln!(text, "NOT TESTED: another date and username. {}", printable(reason))?;
+    }
+    if !conclusions.unsettled.is_empty() {
+        writeln!(text, "\nUNRESOLVED: {UNSETTLED}")?;
+        for doubt in &conclusions.unsettled {
+            writeln!(text, "  {}", printable(doubt))?;
+        }
     }
     writeln!(text, "\n{LIMITS}")
 }
@@ -172,7 +183,7 @@ fn status(finding: &Finding) -> &'static str {
     }
 }
 
-fn action(behaviour: &Behaviour) -> (&'static str, &str) {
+pub fn action(behaviour: &Behaviour) -> (&'static str, &str) {
     match behaviour {
         Behaviour::Connect(host) => ("CONTACTS", host),
         Behaviour::Read(path) => ("READS", path),
@@ -604,6 +615,10 @@ This covers one tested setup: Linux, a fake internet, fake secrets, two dates an
 
     #[test]
     fn what_could_not_be_tested_is_said() {
+        let doubtful = Conclusions { unsettled: BTreeSet::from(["x.test: it changed".into()]), ..Default::default() };
+        let text = render(&[package("a")], &doubtful);
+        assert!(text.contains("UNRESOLVED") && text.contains("x.test: it changed"));
+        assert!(!text.contains("No reportable behaviour seen") && !text.contains("No reportable behaviour linked"), "{text}");
         let conclusions = Conclusions { untested: Some("with x, it fails".into()), ..Default::default() };
         let text = render(&[package("a")], &conclusions);
         assert!(text.contains("NOT TESTED: another date and username. with x, it fails\n"), "{text}");

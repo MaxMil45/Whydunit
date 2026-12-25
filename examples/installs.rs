@@ -1,7 +1,8 @@
-//! One paired observation for docs/installs. Never request real downloads.
+//! One paired observation for docs/installs. Real downloads are requested only with
+//! `--replay`, which measures the replay instead of a single trace.
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::Mutex,
     time::{Duration, Instant},
@@ -12,6 +13,7 @@ use whydunit::{
     gate::conditions,
     model::{Behaviour, Factor, Factors, RunResult, RunSpec, Runner, Stage},
     policy::is_reportable,
+    replay::{conclude_replayed, record},
     secrets::Secrets,
     verdict::Verdict,
 };
@@ -76,6 +78,34 @@ fn main() -> anyhow::Result<()> {
         enabled,
         secrets: pair[0].clone(),
     };
+    let counted = Counted {
+        runner: &runner,
+        runs: Mutex::default(),
+    };
+    let mut result = Conclusions::default();
+    if std::env::args().nth(2).as_deref() == Some("--replay") {
+        let any = BTreeSet::new();
+        let download = |wanted: &BTreeSet<String>| runner.download(wanted, &any, None);
+        let start = Instant::now();
+        let recording = record(&counted, &project, &all, &pair, &any, &download, &|line| eprintln!("{line}"))?;
+        row["record_ms"] = json!(start.elapsed().as_millis());
+        row["downloads"] = json!(recording.supplied.len());
+        let start = Instant::now();
+        let outcome = conclude_replayed(&counted, &recording, &project, &all, &pair, &mut result);
+        row["engine_ms"] = json!(start.elapsed().as_millis());
+        row["status"] = match &outcome {
+            Err(_) => json!(failure(&outcome)),
+            Ok(()) if result.untested.is_some() => json!("untested"),
+            Ok(()) if !result.unsettled.is_empty() => json!("explained, with doubts"),
+            Ok(()) => json!("explained"),
+        };
+        row["unsettled"] = json!(result.unsettled);
+        // Public hosts and the names of fake secrets, so that a result can be checked by hand.
+        row["hosts"] = json!(result.influence);
+        report(row, counted, result);
+        return Ok(());
+    }
+
     let start = Instant::now();
     let trace = runner.run(&spec)?;
     row["trace_ms"] = json!(start.elapsed().as_millis());
@@ -88,25 +118,11 @@ fn main() -> anyhow::Result<()> {
     row["trace"] = json!(events);
     println!("{row}");
 
-    let counted = Counted {
-        runner: &runner,
-        runs: Mutex::default(),
-    };
-    let mut result = Conclusions::default();
     let start = Instant::now();
     let outcome = conclude(&counted, &project, &all, &pair, &mut result);
     row["engine_ms"] = json!(start.elapsed().as_millis());
-    row["runs"] = json!(counted.runs.into_inner().unwrap());
-    row["status"] = if let Err(err) = outcome {
-        // Error messages can include paths and addresses. Retain only the failure class.
-        let msg = err.to_string();
-        json!(if msg.contains("fails before anything") {
-            "install failed"
-        } else if msg.contains("no stable baseline") {
-            "unstable"
-        } else {
-            "engine error"
-        })
+    row["status"] = if outcome.is_err() {
+        json!(failure(&outcome))
     } else if result.untested.is_some() {
         json!("untested")
     } else if !trace.completed || trace.exit_code != Some(0) {
@@ -114,7 +130,24 @@ fn main() -> anyhow::Result<()> {
     } else {
         json!("paired")
     };
+    report(row, counted, result);
+    Ok(())
+}
 
+/// Error messages can include paths and addresses. Retain only the failure class.
+fn failure(outcome: &anyhow::Result<()>) -> &'static str {
+    let msg = outcome.as_ref().err().map(ToString::to_string).unwrap_or_default();
+    if msg.contains("fails before anything") {
+        "install failed"
+    } else if msg.contains("no stable baseline") {
+        "unstable"
+    } else {
+        "engine error"
+    }
+}
+
+fn report(mut row: serde_json::Value, counted: Counted, result: Conclusions) {
+    row["runs"] = json!(counted.runs.into_inner().unwrap());
     let mut findings = BTreeMap::new();
     let mut contacts = BTreeMap::new();
     for finding in result.findings {
@@ -141,5 +174,4 @@ fn main() -> anyhow::Result<()> {
     row["findings"] = json!(findings);
     row["contacts"] = json!(contacts);
     println!("{row}");
-    Ok(())
 }

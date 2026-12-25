@@ -11,6 +11,7 @@ pub mod model;
 pub mod pattern;
 pub mod policy;
 pub mod receipt;
+pub mod replay;
 pub mod search;
 pub mod secrets;
 pub mod strace;

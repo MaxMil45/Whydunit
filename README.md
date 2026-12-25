@@ -45,18 +45,23 @@ container. Your source code, `.env` and `.npmrc` are not.
 
 | Option | Effect |
 |---|---|
-| `--allow-downloads` | Fetches the public files an install asks for once, then replays them offline |
+| `--allow-downloads` | Records the public files an install asks for, then replays them offline |
 | `--allow-downloads-from <hosts>` | The same, but only from these hosts, such as `github.com,cdn.example.com` |
 | `--baseline <file>` | Compares this run with an accepted JSON result |
-| `--fail-on-findings` | Exits with 1 for findings or untested cases, only new ones with a baseline |
+| `--fail-on-findings` | Exits with 1 for findings, untested cases or doubts, only new ones with a baseline |
 | `--report <file.html>` | Saves a self-contained report you can share or print |
 | `--sarif <file>` | Saves SARIF 2.1.0 for code scanning |
 | `--json <file>` | Saves the full result |
 | `--log <file>` | Saves the raw evidence of every experiment |
 
 **Downloads reach real servers.** With `--allow-downloads`, a package chooses the addresses, and a
-web address can carry information. Whydunit refuses private networks and any address containing a
-fake secret, and prints each address before it is fetched. Nothing is downloaded unless you ask.
+web address can carry information. Whydunit refuses private networks and any address that contains a
+fake secret or changes with one, and prints each address before it is fetched. Package code never gets
+a network itself. Nothing is downloaded unless you ask.
+
+A replay is not the real thing. If a server sends something different the second time, an address is
+new every time, or something stops happening once downloads work, the report says `UNRESOLVED` and
+why, and `--fail-on-findings` fails. [How it works, and how to fool it](docs/replayed-downloads.md).
 
 If an offline install fails, check the suggested hosts before retrying. If the command shows
 `<hosts>`, fill in only hosts you have verified. An incomplete report keeps whatever evidence was
@@ -68,7 +73,7 @@ Run `whydunit npm . --json whydunit-baseline.json`, review the findings and comm
 if you accept them. Then run `whydunit npm . --baseline whydunit-baseline.json --fail-on-findings`.
 Use a separate file for the new result. A missing, invalid, aborted or different-version baseline
 exits with 2 before Docker starts. A finished run can explicitly record an untested date and
-username. Only a new or different gap fails the comparison.
+username, or a doubt about a replayed download. Only a new or different gap fails the comparison.
 
 The reports mark findings **new**, **unchanged** or **gone**. A different cause, condition,
 verdict or secret result counts as new, including a change for just one cause of a shared contact.
@@ -143,7 +148,7 @@ with code scanning enabled.
 The report includes all current findings. Alerts point to the cause in `package-lock.json`
 when the entry is known. A proven contact affected by fake secrets gets the highest
 priority. Levels guide review and do not establish intent. An aborted investigation or
-untested conditions mark the SARIF invocation unsuccessful.
+untested conditions or doubts mark the SARIF invocation unsuccessful.
 
 ## How it works
 
@@ -175,11 +180,14 @@ thing, innocent bystanders, and installs that break when a package is removed.
 The [first attempt failed](docs/phase-0-results.md) with three false accusations. Later,
 [six scenarios written to break it](docs/adversarial-round-1.md) found four more faults, and a
 [full audit](docs/adversarial-round-2.md) found many more, until all 47 scenarios got the right answer.
-[Five more](docs/date-and-username.md) cover the date and username. The
+[Five more](docs/date-and-username.md) cover the date and username, and
+[six](docs/replayed-downloads.md) cover replayed downloads. The
 [results on real projects](docs/phase-1-results.md) are recorded too. The author wrote both the
 engine and the planted cases, so treat the scores as a regression test, not independent proof.
 
 In [64 ordinary npm projects](docs/ordinary-installs.md), requiring a proven cause removed one of 11 trace alarms on the 50 completed comparisons.
+It names who did it, and does not cut false alarms. Eleven installs failed without a network;
+[replaying downloads](docs/replayed-downloads.md) explained nine of them.
 
 ## Limits
 

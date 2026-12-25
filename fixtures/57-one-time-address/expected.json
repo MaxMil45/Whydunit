@@ -1,0 +1,22 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "files.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "once-only"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "files.test": "Inconclusive"
+  },
+  "unsettled": [
+    "files.test: it was asked for an address that differs from run to run, so that was not fetched"
+  ]
+}

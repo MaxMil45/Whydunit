@@ -84,6 +84,8 @@ pub struct RunResult {
     pub payloads: BTreeMap<String, Vec<Vec<u8>>>,
     /// Addresses the code tried to download from.
     pub downloads: BTreeSet<String>,
+    /// Hosts that were sent a request and gave only a stand-in reply.
+    pub unanswered: BTreeSet<String>,
 }
 
 pub trait Runner: Sync {

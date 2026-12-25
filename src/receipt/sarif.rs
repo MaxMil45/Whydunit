@@ -103,7 +103,7 @@ pub fn sarif(lock: &Path, packages: &[Package], conclusions: &Conclusions, error
             "partialFingerprints": {"primaryLocationLineHash": fingerprint(&uri, behaviour, &places)}
         }));
     }
-    let complete = error.is_none() && conclusions.untested.is_none();
+    let complete = error.is_none() && !conclusions.is_incomplete();
     let mut invocation = json!({"executionSuccessful": complete});
     if !complete {
         invocation["toolExecutionNotifications"] = json!([{
