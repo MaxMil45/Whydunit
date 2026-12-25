@@ -3,21 +3,22 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{BufWriter, IsTerminal, Write},
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{Mutex, atomic::{AtomicUsize, Ordering}},
+    sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use whydunit::{
     baseline::Baseline,
     compare::compare,
     conclude::{Conclusions, Recorder, conclude, write_runs},
-    docker::{self, DockerRunner, Package},
+    docker::{self, DockerRunner, Package, check_project},
     gate::{Outcome, conditions, passes, run_scenario},
     lockfile::{Locked, explain, locked},
-    model::{Factor, Factors, RunResult, RunSpec, Runner},
-    receipt::{RETRY_WARNING, printable, render_changes, render_comparison, report, sarif},
+    model::{Factor, Factors, RunResult, RunSpec, Runner, Stage},
+    progress::Progress,
+    receipt::{RETRY_WARNING, printable, render_attention, render_changes, render_comparison, report, sarif},
     replay::{conclude_replayed, record, refusal},
     runs,
     secrets::Secrets,
@@ -26,7 +27,7 @@ use whydunit::{
 
 const USAGE: &str = "\
 Usage: whydunit npm [folder] [options]
-       whydunit compare <old.json> <new.json> [--json <file>]
+       whydunit compare <old.json> <new.json> [--json <file>] [--fail-on-findings]
        whydunit gate [--only <id>]
        whydunit runs [delete <name>...]
 
@@ -34,7 +35,7 @@ Options:
   --allow-downloads               record the public files an install asks for, then replay them
   --allow-downloads-from <hosts>  the same, but only from these hosts (a.com,b.com)
   --baseline <file>               compare with an accepted --json result
-  --fail-on-findings              exit with 1 for findings, untested cases or doubts (only new ones with a baseline)
+  --fail-on-findings              exit with 1 for findings, untested cases or doubts (only new ones with a baseline or compare)
   --report <file.html>            save a self-contained HTML report
   --sarif <file>                  save SARIF 2.1.0 for code scanning
   --json <file>                   save the full result
@@ -62,10 +63,7 @@ fn main() -> ExitCode {
             Ok(true)
         }
         ["npm", ref rest @ ..] => NpmOptions::parse(rest).context(USAGE).and_then(|options| npm(&options)),
-        ["compare", old, new] if ![old, new].iter().any(|file| file.starts_with('-')) => compare_results(old, new, None),
-        ["compare", old, new, "--json", json] if ![old, new, json].iter().any(|file| file.starts_with('-')) => {
-            compare_results(old, new, Some(json))
-        }
+        ["compare", ref rest @ ..] => CompareOptions::parse(rest).context(USAGE).and_then(|options| compare_results(&options)),
         ["gate"] => gate(None),
         ["gate", "--only", id] => gate(Some(id)),
         ["runs"] => list_runs(),
@@ -125,6 +123,32 @@ impl<'a> NpmOptions<'a> {
                 _ => options.folder = Some(arg),
             }
         }
+        Some(options)
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CompareOptions<'a> {
+    old: &'a str,
+    new: &'a str,
+    json: Option<&'a str>,
+    fail_on_findings: bool,
+}
+
+impl<'a> CompareOptions<'a> {
+    fn parse(args: &[&'a str]) -> Option<Self> {
+        let mut options = Self::default();
+        let mut files = Vec::new();
+        let mut args = args.iter().copied();
+        while let Some(arg) = args.next() {
+            match arg {
+                "--fail-on-findings" => options.fail_on_findings = true,
+                "--json" => options.json = Some(args.next().filter(|file| !file.starts_with('-'))?),
+                _ if arg.starts_with('-') => return None,
+                _ => files.push(arg),
+            }
+        }
+        [options.old, options.new] = files.try_into().ok()?;
         Some(options)
     }
 }
@@ -216,7 +240,8 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
 }
 
 /// Compares two saved results. Needs no container, and runs nothing.
-fn compare_results(old: &str, new: &str, json: Option<&str>) -> anyhow::Result<bool> {
+fn compare_results(options: &CompareOptions) -> anyhow::Result<bool> {
+    let &CompareOptions { old, new, json, fail_on_findings } = options;
     let load = |file: &str| Baseline::load(file).with_context(|| format!("could not use {file}"));
     let (before, after) = (load(old)?, load(new)?);
     let changes = compare(&before, &after);
@@ -232,16 +257,20 @@ fn compare_results(old: &str, new: &str, json: Option<&str>) -> anyhow::Result<b
     if changes.stopped() {
         bail!("an investigation did not finish, so this comparison is incomplete");
     }
+    if fail_on_findings && changes.attention().fails() {
+        print!("{}", render_attention(&changes));
+        return Ok(false);
+    }
     Ok(true)
 }
 
 fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
     let folder = Path::new(options.folder.unwrap_or("."));
-    let lock = fs::read_to_string(folder.join("package-lock.json")).unwrap_or_default();
+    // The first use of Docker can take minutes, which a mistyped folder should not cost.
+    let lock = check_project(folder)?;
     run.locked = locked(&lock);
     let runner = DockerRunner::new(REAL_RUN_LIMIT)?;
-    eprintln!("Downloading packages without running them...");
-    let fetched = runner.fetch(folder)?;
+    let fetched = Progress::new("Downloading packages without running them").during(|| runner.fetch(folder))?;
     run.packages.clone_from(&fetched.packages);
     explain(&lock, &mut run.packages);
     let packages = &run.packages;
@@ -252,7 +281,7 @@ fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
         return Ok(());
     }
     let noun = if packages.len() == 1 { "package runs" } else { "packages run" };
-    eprintln!("{} {noun} code during install. Experimenting...", packages.len());
+    eprintln!("{} {noun} code during install.", packages.len());
     let mut factors: Factors = packages.iter().map(|p| Factor::Package(p.location.clone())).collect();
     factors.extend(conditions());
     let pair = Secrets::pair();
@@ -260,21 +289,23 @@ fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
     let recording = if options.allow_downloads {
         eprintln!("Each address below was chosen by a package, and will be sent to a real server.");
         let download = |wanted: &BTreeSet<String>| runner.download(wanted, &options.hosts, None);
-        Some(record(&runner, &project, &factors, &pair, &options.hosts, &download, &|line| eprintln!("{}", printable(line)))?)
+        let progress = Progress::new(stage_words(Stage::Download));
+        let say = |line: &str| progress.say(&printable(line));
+        Some(progress.during(|| record(&runner, &project, &factors, &pair, &options.hosts, &download, &say))?)
     } else {
         None
     };
     if let Some(recording) = &recording {
         run.downloaded.clone_from(&recording.supplied);
     }
-    let counted = Counted { runner: &runner, count: AtomicUsize::new(0), wanted: Mutex::default(), supplied: &run.downloaded };
+    let progress = Progress::new(stage_words(Stage::Baseline));
+    let counted = Counted { runner: &runner, progress: &progress, wanted: Mutex::default(), supplied: &run.downloaded };
     let recorder = Recorder::new(&counted);
     let chosen: &dyn Runner = if options.log.is_some() { &recorder } else { &counted };
-    let outcome = match &recording {
+    let outcome = progress.during(|| match &recording {
         Some(recording) => conclude_replayed(chosen, recording, &project, &factors, &pair, &mut run.conclusions),
         None => conclude(chosen, &project, &factors, &pair, &mut run.conclusions),
-    };
-    counted.finish();
+    });
     let wanted = counted.wanted.lock().unwrap();
     let unfinished = outcome.is_err() || run.conclusions.untested.is_some()
         || run.conclusions.findings.iter().any(|f| matches!(f.verdict, Verdict::Inconclusive { .. }));
@@ -287,15 +318,46 @@ fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
     outcome
 }
 
+/// The same command again, with the hosts it needs. What the user typed is kept as it was.
 fn retry_command(options: &NpmOptions, wanted: &BTreeSet<String>) -> String {
-    let folder = options.folder.unwrap_or(".");
-    let folder = if cfg!(windows) { folder.replace('\'', "''") } else { folder.replace('\'', "'\\''") };
-    let hosts = if wanted.is_empty() {
-        "<hosts>".into()
-    } else {
-        wanted.union(&options.hosts).filter(|host| plain_host(host)).cloned().collect::<Vec<_>>().join(",")
-    };
-    format!("whydunit npm '{folder}' --allow-downloads-from '{hosts}'")
+    let mut command = format!("whydunit npm {}", quoted(options.folder.unwrap_or(".")));
+    let files = [
+        ("--baseline", options.baseline), ("--report", options.report), ("--sarif", options.sarif),
+        ("--json", options.json), ("--log", options.log),
+    ];
+    for (name, file) in files {
+        if let Some(file) = file {
+            command.push_str(&format!(" {name} {}", quoted(file)));
+        }
+    }
+    if options.fail_on_findings {
+        command.push_str(" --fail-on-findings");
+    }
+    if options.allow_downloads && options.hosts.is_empty() {
+        return command + " --allow-downloads";
+    }
+    let mut hosts: BTreeSet<_> = wanted.iter().filter(|host| plain_host(host)).map(String::as_str).collect();
+    let unknown = hosts.is_empty();
+    hosts.extend(options.hosts.iter().map(String::as_str));
+    let mut hosts: Vec<_> = hosts.into_iter().collect();
+    if unknown {
+        hosts.push("<hosts>");
+    }
+    command + " --allow-downloads-from " + &quoted(&hosts.join(","))
+}
+
+/// One value for PowerShell on Windows, and for a POSIX shell elsewhere.
+fn quoted(value: &str) -> String {
+    let mut text = String::from("'");
+    for c in value.chars() {
+        match c {
+            // PowerShell reads each of these as a single quote, and a doubled one as itself.
+            '\'' | '\u{2018}'..='\u{201b}' if cfg!(windows) => text.extend([c, c]),
+            '\'' => text.push_str(r"'\''"),
+            _ => text.push(c),
+        }
+    }
+    text + "'"
 }
 
 /// Only put ordinary DNS names in a command someone might paste into a shell.
@@ -306,27 +368,28 @@ fn plain_host(host: &str) -> bool {
     })
 }
 
+fn stage_words(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Download => "Recording what the install downloads",
+        Stage::Baseline => "Watching the install",
+        Stage::Search => "Looking for causes",
+        Stage::Confirm => "Confirming causes",
+        Stage::Secret => "Swapping the fake secrets",
+    }
+}
+
 /// Shows progress as experiments finish.
 struct Counted<'a> {
     runner: &'a DockerRunner,
-    count: AtomicUsize,
+    progress: &'a Progress,
     supplied: &'a BTreeSet<String>,
     /// None until an install breaks. An empty set means we have no usable hosts.
     wanted: Mutex<Option<BTreeSet<String>>>,
 }
 
-impl Counted<'_> {
-    fn finish(&self) {
-        if std::io::stderr().is_terminal() {
-            eprintln!();
-        } else {
-            eprintln!("{} experiments", self.count.load(Ordering::Relaxed));
-        }
-    }
-}
-
 impl Runner for Counted<'_> {
     fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
+        self.progress.stage(stage_words(spec.stage));
         let result = self.runner.run(spec);
         if let Ok(run) = &result && (!run.completed || run.exit_code != Some(0)) {
             let mut wanted = self.wanted.lock().unwrap();
@@ -340,10 +403,7 @@ impl Runner for Counted<'_> {
                 }
             }
         }
-        let count = self.count.fetch_add(1, Ordering::Relaxed) + 1;
-        if std::io::stderr().is_terminal() {
-            eprint!("\r{count} experiments");
-        }
+        self.progress.count();
         result
     }
 }
@@ -466,8 +526,30 @@ mod tests {
         let options = NpmOptions::parse(&["my app", "--allow-downloads-from", "a.test", "--report", "app.html"]).unwrap();
         assert_eq!(options.report, Some("app.html"));
         let wanted = BTreeSet::from(["b.test".into(), "x.test'; echo bad".into()]);
-        assert_eq!(retry_command(&options, &wanted), "whydunit npm 'my app' --allow-downloads-from 'a.test,b.test'");
-        assert!(retry_command(&options, &BTreeSet::new()).ends_with("--allow-downloads-from '<hosts>'"));
+        assert_eq!(retry_command(&options, &wanted), "whydunit npm 'my app' --report 'app.html' --allow-downloads-from 'a.test,b.test'");
+        assert!(retry_command(&options, &BTreeSet::new()).ends_with("--allow-downloads-from 'a.test,<hosts>'"));
+        let options = NpmOptions::parse(&[]).unwrap();
+        let hostile = BTreeSet::from(["x.test'; echo bad".into()]);
+        assert_eq!(retry_command(&options, &hostile), "whydunit npm '.' --allow-downloads-from '<hosts>'");
+    }
+
+    #[test]
+    fn retry_commands_keep_every_option_and_quote_it() {
+        let options = NpmOptions::parse(&[
+            "it's", "--fail-on-findings", "--json", "$(a) b.json", "--sarif", "s.sarif", "--log", "`l`; x", "--baseline", "old.json",
+            "--report", "a&b.html", "--allow-downloads-from", "localhost,a.test'; echo bad",
+        ]).unwrap();
+        let quote = if cfg!(windows) { "''" } else { r"'\''" };
+        assert_eq!(
+            retry_command(&options, &BTreeSet::from(["b.test".into()])),
+            format!("whydunit npm 'it{quote}s' --baseline 'old.json' --report 'a&b.html' --sarif 's.sarif' \
+                     --json '$(a) b.json' --log '`l`; x' --fail-on-findings --allow-downloads-from 'a.test{quote}; echo bad,b.test,localhost'")
+        );
+        // PowerShell also ends a quoted value at a curly quote.
+        assert_eq!(quoted("a\u{2019}b"), if cfg!(windows) { "'a\u{2019}\u{2019}b'" } else { "'a\u{2019}b'" });
+        // Any host was approved before, so the retry must not narrow it.
+        let options = NpmOptions::parse(&["--allow-downloads"]).unwrap();
+        assert_eq!(retry_command(&options, &BTreeSet::from(["b.test".into()])), "whydunit npm '.' --allow-downloads");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 mod html;
 pub use html::report;
 mod compare;
-pub use compare::render_changes;
+pub use compare::{render_attention, render_changes};
 mod sarif;
 pub use sarif::sarif;
 
@@ -76,14 +76,30 @@ fn ordered(conclusions: &Conclusions) -> Vec<&Finding> {
     findings.sort_by_key(|f| {
         let unproven = !matches!(f.verdict, Verdict::Proven { .. });
         let priority = match f.behaviour {
-            Behaviour::Connect(_) if secret_contact(f, conclusions) => 0,
-            Behaviour::Connect(_) => 1,
-            Behaviour::Read(_) => 2,
-            _ => 3,
+            Behaviour::Connect(_) => 0,
+            Behaviour::Read(_) => 1,
+            _ => 2,
         };
-        (unproven, priority)
+        // What was sent is known even when its cause is not.
+        (!secret_contact(f, conclusions), unproven, priority)
     });
     findings
+}
+
+const PROVEN_CAUSES: &str = "Proven causes";
+
+/// The heading that each of the `ordered` findings belongs under. Contacts that sent a secret
+/// only need their own when some have no proven cause, as they would come first anyway.
+fn heading(finding: &Finding, conclusions: &Conclusions) -> &'static str {
+    let proven = |f: &Finding| matches!(f.verdict, Verdict::Proven { .. });
+    let secret = |f: &Finding| secret_contact(f, conclusions);
+    if secret(finding) && conclusions.findings.iter().any(|f| secret(f) && !proven(f)) {
+        "Fake secrets affected what was sent"
+    } else if proven(finding) {
+        PROVEN_CAUSES
+    } else {
+        "Without a proven cause"
+    }
 }
 
 fn changes(comparison: &Comparison) -> Vec<String> {
@@ -114,16 +130,19 @@ fn write_receipt(text: &mut String, packages: &[Package], conclusions: &Conclusi
     };
     let mut named = BTreeSet::new();
     let mut unexplained = 0;
+    let mut previous = PROVEN_CAUSES;
     for entry in entries {
+        let heading = heading(entry.finding, conclusions);
+        if heading != previous {
+            writeln!(text, "{}\n", heading.to_uppercase())?;
+            previous = heading;
+        }
         let (verb, what) = action(&entry.finding.behaviour);
         let what = printable(entry.group.as_deref().unwrap_or(what));
         let verdict = status(entry.finding);
         if let Verdict::Proven { causes } = &entry.finding.verdict {
             named.extend(causes.iter().flatten().filter_map(location));
         } else {
-            if unexplained == 0 {
-                writeln!(text, "WITHOUT A PROVEN CAUSE\n")?;
-            }
             unexplained += entry.count;
         }
         if let Some(diff) = comparison {

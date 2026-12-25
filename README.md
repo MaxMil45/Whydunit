@@ -32,13 +32,18 @@ A change to the chain alone does not fail a baseline check.
 
 ## Try it
 
-You need [Docker](https://www.docker.com/) and [Rust](https://rustup.rs/).
+You need [Docker](https://www.docker.com/) and [Rust](https://rustup.rs/). In a copy of this
+repository, install the `whydunit` command, then point it at a project:
 
 ```sh
-cargo run --release -- npm path/to/your/project
+cargo install --path .
+whydunit npm path/to/your/project
 ```
 
-The first run builds a container image, which takes a few minutes.
+The first run builds a container image, which takes a few minutes. Your folder is checked before
+Docker is contacted, so a wrong path shows at once. If Docker cannot be used, the message says
+whether it is missing, stopped or refusing access, when that is certain. Long steps show the
+current stage and the time so far.
 
 The project needs a `package-lock.json`. Only that file and `package.json` are copied into the
 container. Your source code, `.env` and `.npmrc` are not.
@@ -63,7 +68,8 @@ A replay is not the real thing. If a server sends something different the second
 new every time, or something stops happening once downloads work, the report says `UNRESOLVED` and
 why, and `--fail-on-findings` fails. [How it works, and how to fool it](docs/replayed-downloads.md).
 
-If an offline install fails, check the suggested hosts before retrying. If the command shows
+If an offline install fails, check the suggested hosts before retrying. The suggested command keeps
+the options you gave. If the command shows
 `<hosts>`, fill in only hosts you have verified. An incomplete report keeps whatever evidence was
 available. Review package names, file paths and download URLs before sharing it.
 
@@ -100,8 +106,14 @@ UNSURE: seen in only one result, with no proven cause, so it may just vary betwe
   CONTACTS  mirror7.test  (new only)
 ```
 
+If fake secrets affected what was sent to a contact, and the old result did not show that, it comes
+first under a warning. It says `CAUSE NOT PROVEN` when no package could be shown to be behind it.
+Reports list such contacts first too.
+
 `compare` only reads the two files, so it needs no Docker and runs no package code. Add
-`--json <file>` for the full comparison. It lists contacts, files, install scripts, programs
+`--json <file>` for the full comparison. Add `--fail-on-findings` to exit with 1 when something new
+needs attention, by the same rules as with `--baseline`. Without it, differences alone exit with 0.
+The comparison lists contacts, files, install scripts, programs
 started in every run of some setup, and every dependency that differs in the lockfile. No cause
 is looked for when a program is started.
 
@@ -113,7 +125,7 @@ Results saved before this command existed do not hold the lockfile, script text 
 the comparison says so. Use the same options for both results.
 
 This differs from `--baseline`, which checks a new run against findings you have already accepted
-and can fail a build.
+while it runs. `compare` works on two results you already have.
 
 ## Use in CI
 
@@ -194,8 +206,9 @@ with code scanning enabled.
 ```
 
 The report includes all current findings. Alerts point to the cause in `package-lock.json`
-when the entry is known. A proven contact affected by fake secrets gets the highest
-priority. Levels guide review and do not establish intent. An aborted investigation or
+when the entry is known. A contact affected by fake secrets gets the highest
+priority, whether or not its cause is proven. Levels guide review and do not establish intent.
+An aborted investigation or
 untested conditions or doubts mark the SARIF invocation unsuccessful.
 
 ## How it works

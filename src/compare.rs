@@ -4,7 +4,7 @@
 //! shown it. Everything else is unsure, with the reason.
 
 use crate::{
-    baseline::{Baseline, SecretChange, secret_change},
+    baseline::{Baseline, Comparison, SecretChange, secret_change},
     conclude::Conclusions,
     influence::Influence,
     lockfile::Locked,
@@ -32,6 +32,17 @@ pub struct Difference<'a> {
     pub why: Option<&'static str>,
     pub before: Option<&'a Finding>,
     pub after: Option<&'a Finding>,
+    pub new_secret: Option<NewSecret<'a>>,
+}
+
+/// An effect of the fake secrets on what is sent, which only the new result showed.
+/// The secret test does not need a proven cause, so this is never held back for want of one.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct NewSecret<'a> {
+    /// Found in what was sent. Empty if what was sent only changed with the secrets.
+    pub found: BTreeSet<&'a str>,
+    pub depends_on: BTreeSet<&'a str>,
+    pub cause_proven: bool,
 }
 
 /// A dependency that is not the same in both lockfiles.
@@ -77,10 +88,16 @@ impl Changes<'_> {
     pub fn stopped(&self) -> bool {
         self.old.error.is_some() || self.new.error.is_some()
     }
+
+    /// What `--fail-on-findings` fails for, by the same rules as `--baseline`.
+    pub fn attention(&self) -> Comparison {
+        self.old
+            .compare(&self.new.packages, &self.new.conclusions)
+    }
 }
 
 const NOT_COMPLETE: &str = "seen in only one result, but the comparison is incomplete";
-const NOT_PROVEN: &str =
+pub(crate) const NOT_PROVEN: &str =
     "seen in only one result, with no proven cause, so it may just vary between runs";
 const SIMILAR: &str = "the other result has a similar name, so this may be the same thing";
 const CAUSE_LOST: &str = "seen in both, but a cause was proven in only one";
@@ -261,11 +278,48 @@ fn behaviours<'a>(old: &'a Baseline, new: &'a Baseline) -> Vec<Difference<'a>> {
                 why,
                 before,
                 after,
+                new_secret: after.and_then(|after| new_secret(old, new, after)),
             }
         })
         .collect();
-    differences.sort_by_key(|d| !matches!(d.behaviour, Behaviour::Connect(_)));
+    differences.sort_by_key(|d| {
+        let contact = matches!(d.behaviour, Behaviour::Connect(_));
+        (d.new_secret.is_none(), !contact)
+    });
     differences
+}
+
+/// The secrets behind what was sent to a host, and `None` if they had no known effect.
+fn secrets_sent<'a>(host: &str, c: &'a Conclusions) -> Option<[BTreeSet<&'a str>; 2]> {
+    let each = c.by_cause.get(host).into_iter().flatten();
+    let mut found = BTreeSet::new();
+    let mut affected = false;
+    for influence in each.map(|one| &one.influence).chain(c.influence.get(host)) {
+        if let Influence::Influences { found: names } = influence {
+            affected = true;
+            found.extend(names.iter().map(String::as_str));
+        }
+    }
+    let depends_on = c.depends_on.get(host).into_iter().flatten();
+    affected.then(|| [found, depends_on.map(String::as_str).collect()])
+}
+
+fn new_secret<'a>(old: &Baseline, new: &'a Baseline, after: &Finding) -> Option<NewSecret<'a>> {
+    let Behaviour::Connect(host) = &after.behaviour else {
+        return None;
+    };
+    let [found, depends_on] = secrets_sent(host, &new.conclusions)?;
+    if let Some([a, b]) = secrets_sent(host, &old.conclusions) {
+        let mut names = found.iter().chain(&depends_on);
+        if names.all(|name| a.contains(name) || b.contains(name)) {
+            return None;
+        }
+    }
+    Some(NewSecret {
+        found,
+        depends_on,
+        cause_proven: matches!(after.verdict, Verdict::Proven { .. }),
+    })
 }
 
 fn shared(
@@ -549,6 +603,135 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    fn unproven(host: &str) -> Value {
+        json!({"behaviour": {"Connect": host}, "rewritten": [], "verdict": {"Inconclusive": {"reason": "no \u{1b}cause"}}})
+    }
+
+    fn leak(names: &[&str]) -> Value {
+        json!({"Influences": {"found": names}})
+    }
+
+    #[test]
+    fn a_secret_sent_somewhere_new_comes_first_even_without_a_proven_cause() {
+        let old = result("1.0.0", "1.0.0", &[]);
+        let mut new = result(
+            "2.0.0",
+            "1.0.0",
+            &[contact("a.test", "tool"), unproven("evil.test")],
+        );
+        new["influence"]["evil.test"] = leak(&["NPM_TOKEN\u{1b}"]);
+        let expected = [("evil.test", Change::Unsure), ("a.test", Change::New)];
+        let text = check(&old, &new, &expected);
+        assert!(
+            text.starts_with(
+                "WARNING: fake secrets affected what was sent to 1 contact, which the old result did not show"
+            ),
+            "{text}"
+        );
+        for line in [
+            "NEW RESULT ONLY  CONTACTS  evil.test  CAUSE NOT PROVEN\n",
+            "  Why       no \\u{1b}cause\n",
+            "  Secret    the fake NPM_TOKEN\\u{1b} was found in what was sent\n",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+        // It is shown once, and nothing calls it proven or plays it down.
+        assert_eq!(text.matches("evil.test").count(), 1, "{text}");
+        assert!(
+            !text.contains("may just vary") && !text.contains('\u{1b}'),
+            "{text}"
+        );
+        let (a, b) = (load(&old), load(&new));
+        let saved = serde_json::to_value(compare(&a, &b)).unwrap();
+        assert_eq!(
+            saved["behaviours"][0]["new_secret"],
+            json!({"found": ["NPM_TOKEN\u{1b}"], "depends_on": [], "cause_proven": false})
+        );
+        assert_eq!(saved["behaviours"][1]["new_secret"], json!(null));
+
+        // A gap in either result, or a similar name, is said but does not hide it.
+        let mut partial = old.clone();
+        partial["untested"] = json!("it fails");
+        let text = check(
+            &partial,
+            &new,
+            &[("evil.test", Change::Unsure), ("a.test", Change::Unsure)],
+        );
+        assert!(
+            text.starts_with("WARNING")
+                && text.contains("INCOMPLETE COMPARISON")
+                && text.contains("  Compared  seen in only one result, but the comparison"),
+            "{text}"
+        );
+        // One hidden in another form counts as well, without saying that it was found.
+        new["influence"]["evil.test"] = leak(&[]);
+        let text = check(&old, &new, &expected);
+        assert!(
+            text.starts_with("WARNING") && text.contains("secrets changed what was sent"),
+            "{text}"
+        );
+        // Going back again sends nothing new.
+        let text = check(
+            &new,
+            &old,
+            &[("a.test", Change::Gone), ("evil.test", Change::Unsure)],
+        );
+        assert!(!text.contains("WARNING"), "{text}");
+    }
+
+    #[test]
+    fn a_known_contact_that_starts_sending_a_secret_comes_first() {
+        let before = |verdict: Value, influence: Value| {
+            let mut value = result("1.0.0", "1.0.0", &[contact("a.test", "tool"), verdict]);
+            value["influence"]["x.test"] = influence;
+            value
+        };
+        let quiet = json!("NotObserved");
+        let proven = contact("x.test", "tool");
+        for (old, new, change, status) in [
+            // The secret test was clear both times.
+            (
+                before(proven.clone(), quiet.clone()),
+                before(proven.clone(), leak(&["NPM_TOKEN"])),
+                Change::Changed,
+                "CHANGED  CONTACTS  x.test  CAUSE PROVEN\n",
+            ),
+            // A cause was proven only before, which used to hide the secret.
+            (
+                before(proven.clone(), quiet.clone()),
+                before(unproven("x.test"), leak(&["NPM_TOKEN"])),
+                Change::Unsure,
+                "IN BOTH RESULTS  CONTACTS  x.test  CAUSE NOT PROVEN\n",
+            ),
+            (
+                before(proven.clone(), json!("Inconclusive")),
+                before(proven.clone(), leak(&["NPM_TOKEN"])),
+                Change::Unsure,
+                "IN BOTH RESULTS  CONTACTS  x.test  CAUSE PROVEN\n",
+            ),
+            // Another secret is new too.
+            (
+                before(proven.clone(), leak(&["GITHUB_TOKEN"])),
+                before(proven.clone(), leak(&["GITHUB_TOKEN", "NPM_TOKEN"])),
+                Change::Changed,
+                "CHANGED  CONTACTS  x.test  CAUSE PROVEN\n",
+            ),
+        ] {
+            let text = check(&old, &new, &[("x.test", change), ("a.test", Change::InBoth)]);
+            assert!(text.starts_with("WARNING") && text.contains(status), "{text}");
+            assert!(text.contains("  Was       "), "{text}");
+            assert_eq!(text.matches("CONTACTS  x.test").count(), 1, "{text}");
+        }
+        // What the old result already showed is not news.
+        let same = before(unproven("x.test"), leak(&["NPM_TOKEN"]));
+        let text = check(
+            &same,
+            &same,
+            &[("a.test", Change::InBoth), ("x.test", Change::InBoth)],
+        );
+        assert!(!text.contains("WARNING"), "{text}");
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub mod lockfile;
 pub mod model;
 pub mod pattern;
 pub mod policy;
+pub mod progress;
 pub mod receipt;
 pub mod replay;
 pub mod runs;

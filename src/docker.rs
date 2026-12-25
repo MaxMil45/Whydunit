@@ -7,6 +7,7 @@ use crate::{
     image,
     model::{Behaviour, Factor, Project, RunResult, RunSpec, Runner},
     policy::normalise,
+    progress::Progress,
     strace::parse_traces,
 };
 use anyhow::{Context, bail};
@@ -52,12 +53,55 @@ pub fn check_not_stopped() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Names a reason only when it is certain. Otherwise it repeats what is known.
 #[derive(Debug)]
-pub struct DockerUnavailable;
+pub enum DockerUnavailable {
+    NotInstalled,
+    NotRunning,
+    Denied,
+    NotStarted(String),
+    Other(String),
+}
+
+impl DockerUnavailable {
+    fn from_start(error: &std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => Self::NotInstalled,
+            _ => Self::NotStarted(error.to_string()),
+        }
+    }
+
+    /// Only a local Docker can be called stopped. One elsewhere may just be out of reach.
+    fn from_message(message: &str) -> Self {
+        let lines: Vec<_> = message.lines().map(|line| line.trim().to_lowercase()).collect();
+        let local = |signs: &[&str]| {
+            lines.iter().any(|line| {
+                ["unix://", "dial unix", "npipe:", "//./pipe/"].iter().any(|place| line.contains(place))
+                    && signs.iter().any(|sign| line.contains(sign))
+            })
+        };
+        if local(&["permission denied", "access is denied"]) {
+            Self::Denied
+        } else if local(&["is the docker daemon running", "no such file or directory", "connection refused", "cannot find the file"]) {
+            Self::NotRunning
+        } else {
+            Self::Other(message.split_whitespace().collect::<Vec<_>>().join(" "))
+        }
+    }
+}
 
 impl std::fmt::Display for DockerUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Docker is not running. Start Docker Desktop and try again.")
+        match self {
+            Self::NotInstalled => f.write_str(
+                "Docker is not installed, or its `docker` command is not on the PATH. Install it from https://www.docker.com/ and try again.",
+            ),
+            Self::NotRunning => f.write_str("Docker is not running. Start Docker Desktop and try again."),
+            Self::Denied => f.write_str("Access to Docker was denied. Check that your account is allowed to use Docker, then try again."),
+            Self::NotStarted(error) => write!(f, "The `docker` command could not be started: {error}"),
+            Self::Other(said) if said.is_empty() => f.write_str("Docker could not be used, so nothing was run. It gave no reason."),
+            Self::Other(said) => write!(f, "Docker could not be used, so nothing was run. It said: {said}"),
+        }
     }
 }
 
@@ -86,6 +130,25 @@ struct Exit {
     exit_code: i32,
 }
 
+/// Checks everything that can be checked without Docker, and returns the lockfile.
+pub fn check_project(folder: &Path) -> anyhow::Result<String> {
+    if !folder.try_exists().with_context(|| format!("could not read {}", folder.display()))? {
+        bail!("{} does not exist", folder.display());
+    }
+    if !folder.is_dir() {
+        bail!("{} is not a folder. Choose the one that holds package.json.", folder.display());
+    }
+    let read = |file: &str, advice: &str| match fs::read(folder.join(file)) {
+        Ok(contents) => Ok(contents),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!("{} has no {file}. {advice}", folder.display()),
+        Err(error) => Err(error).with_context(|| format!("could not read {}", folder.join(file).display())),
+    };
+    let [package, lock] = PROJECT_FILES;
+    read(package, "Choose the folder of an npm project.")?;
+    let lock = read(lock, "Run `npm install --package-lock-only` there first.")?;
+    Ok(String::from_utf8(lock).unwrap_or_default())
+}
+
 /// Differences on disk between the start and end of a run, however they were made.
 #[derive(Deserialize)]
 struct Changes {
@@ -111,14 +174,18 @@ impl DockerRunner {
                 .status()
                 .is_ok_and(|status| status.success())
         };
-        if !answers(&["version", "--format", "{{.Server.Version}}"]) {
-            return Err(DockerUnavailable.into());
+        let asked = Command::new(program).args(["version", "--format", "{{.Server.Version}}"]).output();
+        let asked = asked.map_err(|error| DockerUnavailable::from_start(&error))?;
+        if !asked.status.success() {
+            return Err(DockerUnavailable::from_message(&String::from_utf8_lossy(&asked.stderr)).into());
         }
         if !answers(&["image", "inspect", image::tag()]) {
-            eprintln!("Building the container image. This happens once and takes a few minutes...");
             let folder = tempfile::tempdir()?;
             image::write_to(folder.path())?;
-            let built = Command::new(program).args(["build", "--quiet", "--tag", image::tag(), path(folder.path())?]).output()?;
+            let mut build = Command::new(program);
+            build.args(["build", "--quiet", "--tag", image::tag(), path(folder.path())?]);
+            let progress = Progress::new("Building the container image, once, which takes a few minutes");
+            let built = progress.during(|| build.output())?;
             if !built.status.success() {
                 bail!("the container image could not be built:\n{}", String::from_utf8_lossy(&built.stderr).trim());
             }
@@ -159,11 +226,7 @@ impl DockerRunner {
 
     /// Downloads a project's packages, without running any of their code.
     pub fn fetch(&self, folder: &Path) -> anyhow::Result<Fetched<'_>> {
-        for file in PROJECT_FILES {
-            if !folder.join(file).is_file() {
-                bail!("{} has no {file}. Run `npm install --package-lock-only` there first.", folder.display());
-            }
-        }
+        check_project(folder)?;
         let container = self.create(image::tag(), "fetch", &REAL_INTERNET, "/opt/whydunit/fetch.js", FETCH_LIMIT)?;
         for file in PROJECT_FILES {
             self.docker(&["cp", path(&folder.join(file))?, &format!("{}:/input/{file}", container.name)])?;
@@ -571,6 +634,32 @@ mod tests {
             Behaviour::Tamper("/work/index.js".into()),
         ];
         assert_eq!(collected(&[EXIT, ("changes.json", changes), ("trace.7", "")], Vec::new()).behaviours, BTreeSet::from(expected));
+    }
+
+    #[test]
+    fn docker_problems_are_told_apart_only_when_that_is_certain() {
+        let failed = |text: &str| DockerUnavailable::from_message(text).to_string();
+        for text in [
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+            "failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /var/run/docker.sock: connect: no such file or directory",
+            "failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine; check if the path is correct and if the daemon is running: open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.",
+            "error during connect: Get \"http://%2F%2F.%2Fpipe%2Fdocker_engine/v1.24/version\": open //./pipe/docker_engine: The system cannot find the file specified.",
+            "WARNING: Error loading config file: open /home/me/.docker/config.json: permission denied\nCannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+        ] {
+            assert_eq!(failed(text), "Docker is not running. Start Docker Desktop and try again.", "{text}");
+        }
+        for text in [
+            "permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock: Get \"http://%2Fvar%2Frun%2Fdocker.sock/v1.24/version\": dial unix /var/run/docker.sock: connect: permission denied",
+            "error during connect: open //./pipe/docker_engine: Access is denied.",
+        ] {
+            assert!(failed(text).starts_with("Access to Docker was denied."), "{text}");
+        }
+        // Another machine may be down, or the address may be wrong. Only Docker's words are known.
+        let remote = "Cannot connect to the Docker daemon at tcp://10.0.0.1:2375. Is the docker daemon running?";
+        assert_eq!(failed(remote), format!("Docker could not be used, so nothing was run. It said: {remote}"));
+        assert_eq!(failed(" \n"), "Docker could not be used, so nothing was run. It gave no reason.");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(DockerUnavailable::from_start(&denied).to_string().starts_with("The `docker` command could not be started: "));
     }
 
     #[test]

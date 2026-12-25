@@ -7,15 +7,47 @@ fn whydunit(args: &[&str]) -> (Option<i32>, String) {
 }
 
 #[test]
-fn says_when_docker_is_not_running() {
+fn says_when_docker_is_not_installed() {
     let (code, message) = whydunit(&["gate"]);
     assert_eq!(code, Some(2));
-    assert_eq!(message.trim(), "Docker is not running. Start Docker Desktop and try again.");
+    assert!(message.starts_with("Docker is not installed, or its `docker` command is not on the PATH."), "{message}");
+}
+
+/// A folder that passes every check made before Docker is needed.
+fn project() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["package.json", "package-lock.json"] {
+        std::fs::write(dir.path().join(file), "{}").unwrap();
+    }
+    dir
+}
+
+#[test]
+fn mistakes_with_the_folder_show_before_docker_is_needed() {
+    let dir = project();
+    let folder = dir.path().to_str().unwrap();
+    let missing = dir.path().join("nope");
+    let file = dir.path().join("package.json");
+    let refused = |folder: &str, words: &str| {
+        let (code, message) = whydunit(&["npm", folder]);
+        assert_eq!(code, Some(2));
+        assert!(message.contains(words) && !message.contains("Docker"), "{message}");
+    };
+    refused(missing.to_str().unwrap(), "does not exist");
+    refused(file.to_str().unwrap(), "is not a folder");
+    assert!(whydunit(&["npm", folder]).1.contains("Docker is not installed"));
+    let lock = dir.path().join("package-lock.json");
+    std::fs::remove_file(&lock).unwrap();
+    refused(folder, "has no package-lock.json. Run `npm install --package-lock-only` there first.");
+    std::fs::create_dir(&lock).unwrap();
+    refused(folder, "could not read");
+    std::fs::remove_file(&file).unwrap();
+    refused(folder, "has no package.json");
 }
 
 #[test]
 fn explains_usage() {
-    for args in [&[][..], &["nope"], &["gate", "--only"], &["runs", "delete"], &["npm", "--json"], &["npm", "a", "b"], &["npm", "--nope"], &["compare", "a"], &["compare", "a", "--json"]] {
+    for args in [&[][..], &["nope"], &["gate", "--only"], &["runs", "delete"], &["npm", "--json"], &["npm", "a", "b"], &["npm", "--nope"], &["compare", "a"], &["compare", "a", "--json"], &["compare", "a", "b", "--json", "--fail-on-findings"], &["compare", "a", "b", "c"]] {
         let (code, message) = whydunit(args);
         assert_eq!(code, Some(2));
         assert!(message.contains("Usage: whydunit npm [folder]"), "{message}");
@@ -71,10 +103,12 @@ fn an_aborted_run_saves_an_incomplete_report() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("report.html");
     let sarif = dir.path().join("report.sarif");
-    let (code, _) = whydunit(&["npm", "--report", file.to_str().unwrap(), "--sarif", sarif.to_str().unwrap()]);
+    let project = project();
+    let folder = project.path().to_str().unwrap();
+    let (code, _) = whydunit(&["npm", folder, "--report", file.to_str().unwrap(), "--sarif", sarif.to_str().unwrap()]);
     assert_eq!(code, Some(2));
     let page = std::fs::read_to_string(file).unwrap();
-    assert!(page.contains("INCOMPLETE INVESTIGATION") && page.contains("Docker is not running"));
+    assert!(page.contains("INCOMPLETE INVESTIGATION") && page.contains("Docker is not installed"));
     assert!(!page.contains("No reportable behaviour"));
     let data: serde_json::Value = serde_json::from_slice(&std::fs::read(sarif).unwrap()).unwrap();
     assert_eq!(data["version"], "2.1.0");
@@ -88,7 +122,9 @@ fn baseline_is_checked_before_docker_or_output_files() {
     let path = dir.path().join("accepted.json");
     let file = path.to_str().unwrap();
     let output = dir.path().join("report.html");
-    let check = || whydunit(&["npm", "--baseline", file, "--report", output.to_str().unwrap()]);
+    let project = project();
+    let folder = project.path().to_str().unwrap();
+    let check = || whydunit(&["npm", folder, "--baseline", file, "--report", output.to_str().unwrap()]);
     let invalid = || {
         let (code, message) = check();
         assert_eq!(code, Some(2));
@@ -122,7 +158,7 @@ fn baseline_is_checked_before_docker_or_output_files() {
     let (_, message) = whydunit(&["npm", "--baseline", file, "--sarif", alias.to_str().unwrap()]);
     assert!(message.contains("separate paths"));
     assert_eq!(std::fs::read_to_string(file).unwrap(), valid.to_string());
-    assert!(check().1.contains("Docker is not running"));
+    assert!(check().1.contains("Docker is not installed"));
 }
 
 #[test]
@@ -139,6 +175,7 @@ fn compares_two_saved_results_without_docker() {
     value["locked"]["a"]["version"] = "2.0.0".into();
     std::fs::write(&new, value.to_string()).unwrap();
     assert_eq!(whydunit(&["compare", &old, &new, "--json", &out]).0, Some(0));
+    assert_eq!(whydunit(&["compare", &old, &new, "--fail-on-findings"]).0, Some(0));
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
     assert_eq!(saved["dependencies"][0]["location"], "a");
     assert_eq!(saved["dependencies"][0]["after"]["version"], "2.0.0");
@@ -151,4 +188,42 @@ fn compares_two_saved_results_without_docker() {
     std::fs::write(&new, value.to_string()).unwrap();
     let (code, message) = whydunit(&["compare", &old, &new]);
     assert!(code == Some(2) && message.contains("incomplete"), "{message}");
+    assert_eq!(whydunit(&["compare", &old, &new, "--fail-on-findings"]).0, Some(2));
+}
+
+#[test]
+fn compare_can_fail_when_something_new_needs_attention() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (old, new, out) = (path("old.json"), path("new.json"), path("out.json"));
+    let quiet = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"), "error": null, "downloads": [], "findings": [],
+        "packages": [{"location": "a", "name": "a", "version": "1"}],
+        "influence": {}, "by_cause": {}, "untested": null, "depends_on": {}
+    });
+    let mut leak = quiet.clone();
+    leak["findings"] = serde_json::json!([
+        {"behaviour": {"Connect": "evil.test"}, "verdict": {"Inconclusive": {"reason": "it varies"}}, "rewritten": []}
+    ]);
+    leak["influence"] = serde_json::json!({"evil.test": {"Influences": {"found": ["NPM_TOKEN"]}}});
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_whydunit")).args(args).env("PATH", "").output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    std::fs::write(&old, quiet.to_string()).unwrap();
+    std::fs::write(&new, leak.to_string()).unwrap();
+    let (code, text) = run(&["compare", &old, &new]);
+    assert!(code == Some(0) && text.starts_with("WARNING") && !text.contains("NEEDS ATTENTION"), "{text}");
+    for args in [&["--fail-on-findings"][..], &["--fail-on-findings", "--json", &out], &["--json", &out, "--fail-on-findings"]] {
+        let (code, text) = run(&[&["compare", &old, &new], args].concat());
+        assert!(code == Some(1) && text.contains("NEEDS ATTENTION") && text.contains("  CONTACTS  evil.test\n"), "{text}");
+    }
+    // What was there before, or has gone, is not new.
+    assert_eq!(run(&["compare", &new, &new, "--fail-on-findings"]).0, Some(0));
+    assert_eq!(run(&["compare", &new, &old, "--fail-on-findings"]).0, Some(0));
+    let mut untested = quiet.clone();
+    untested["untested"] = "it \u{1b}fails".into();
+    std::fs::write(&new, untested.to_string()).unwrap();
+    let (code, text) = run(&["compare", &old, &new, "--fail-on-findings"]);
+    assert!(code == Some(1) && text.contains("NEEDS ATTENTION") && !text.contains('\u{1b}'), "{text}");
 }
