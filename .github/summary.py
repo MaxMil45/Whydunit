@@ -30,6 +30,9 @@ def changes(result):
     if result["untested"] is not None:
         label = "New gap" if diff["new_untested"] else "Still untested"
         yield f"{label} (date and username)  {visible(result['untested'])}"
+    for doubt in result["unsettled"]:
+        label = "New doubt" if doubt in diff["new_unsettled"] else "Still unresolved"
+        yield f"{label}  {visible(doubt)}"
     versions = {p["location"]: p["version"] for p in result["packages"]}
     before = diff["previous_versions"]
     findings = {key(f["behaviour"]): f["verdict"] for f in result["findings"]}
@@ -65,10 +68,10 @@ def summary(result, receipt):
     diff = result["comparison"]
     if diff is None:
         text = "\n".join(visible(line) for line in receipt.split("\n"))
-        active = bool(result["findings"]) or result["untested"] is not None
+        active = bool(result["findings"]) or result["untested"] is not None or bool(result["unsettled"])
     else:
         text = "\n".join(changes(result))
-        active = bool(diff["new"]) or diff["new_untested"]
+        active = bool(diff["new"]) or diff["new_untested"] or bool(diff["new_unsettled"])
     # One HTML block, even across blank lines. No raw mentions or Markdown links.
     escaped = html.escape(text, quote=False).translate(str.maketrans({c: f"&#{ord(c)};" for c in "\n\r@[]!:#\x60"}))
     if len(escaped) > 60000:

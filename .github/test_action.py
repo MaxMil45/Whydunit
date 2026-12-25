@@ -15,11 +15,11 @@ class ActionTests(unittest.TestCase):
         changed = {"Read": "file"}
         verdict = {"Proven": {"causes": [[{"Package": attack}, "Later"], [{"Package": "other"}]]}}
         result = {
-            "error": None, "untested": None, "influence": {attack: {"Influences": {"found": []}}},
+            "error": None, "untested": None, "unsettled": [], "influence": {attack: {"Influences": {"found": []}}},
             "packages": [{"location": attack, "version": "2"}, {"location": "other", "version": "3"}],
             "findings": [{"behaviour": b, "verdict": verdict} for b in [new, changed]],
             "comparison": {"new": [new, changed], "changed": [changed], "gone": [{"Probe": attack}],
-                           "unchanged": [], "previous_versions": {attack: "1", "unrelated": "4"}, "new_untested": False}
+                           "unchanged": [], "previous_versions": {attack: "1", "unrelated": "4"}, "new_untested": False, "new_unsettled": []}
         }
         body, active = summary(result, "")
         self.assertTrue(active)

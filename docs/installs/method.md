@@ -30,6 +30,7 @@ tarballs with integrity metadata and check locked versions for OSV `MAL-` IDs
 before fetching them for the experiment.
 Stop on suspect packages. Popularity, age and this screen cannot guarantee safety.
 Only run dependency scripts in Whydunit's offline containers. No real download replay.
+(The 11 failures were [measured again with it](../replayed-downloads.md) later, as a separate step.)
 
 ## Four decisions per project
 

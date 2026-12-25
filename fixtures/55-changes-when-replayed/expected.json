@@ -1,0 +1,22 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "files.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "two-faced"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "files.test": "NotObserved"
+  },
+  "unsettled": [
+    "CONTACTS elsewhere.test: seen only while a download was missing, and not once it was replayed"
+  ]
+}

@@ -104,3 +104,30 @@ fn private_addresses_are_never_downloaded_from() {
     let (_, text) = docker(&["run", "--rm", "--network", "none", image(), "node", "-e", script]);
     assert_eq!(text.trim(), "[[],true,true,false]");
 }
+
+#[test]
+#[ignore = "needs docker"]
+fn every_download_is_asked_for_twice() {
+    let script = "const {collect,planted}=require('/opt/whydunit/download.js');const fs=require('fs');
+         const at=(name)=>'https://a.test/'+name, to=(location)=>({status:302,headers:{location}});
+         const servers={[at('same')]:{bodies:['x']},[at('new')]:{bodies:['x','y']},[at('busy')]:{status:503},
+           [at('rationed')]:{status:403,headers:{'x-ratelimit-remaining':'0'}},[at('gone')]:{status:404,bodies:['no']},
+           [at('signed')]:to('https://b.test/f?s=1'),'https://b.test/f?s=1':{bodies:['z']},
+           [at('moves')]:to('new2'),[at('new2')]:{bodies:['1','2']},[at('inside')]:to('https://10.0.0.1/'),[at('loop')]:to('loop')};
+         const names=Object.keys(servers);
+         collect(names.filter(n=>n.startsWith(at(''))&&!n.endsWith('new2')),['a.test','b.test'],planted(servers)).then(async r=>{
+           const only=await collect([at('signed')],['a.test'],planted(servers));
+           const kept=Object.keys(r.index).filter(k=>!fs.existsSync('/files/'+r.index[k].file));
+           console.log(JSON.stringify([Object.keys(r.index).sort(),r.failed,r.changed.sort(),kept,Object.keys(only.index)]))})";
+    let (_, text) = docker(&["run", "--rm", "--network", "none", image(), "node", "-e", script]);
+    let got: serde_json::Value = serde_json::from_str(text.trim()).expect(&text);
+    let a = |names: &[&str]| names.iter().map(|n| format!("https://a.test/{n}")).collect::<Vec<_>>();
+    let mut answered = a(&["gone", "inside", "loop", "moves", "new", "new2", "same", "signed"]);
+    answered.push("https://b.test/f?s=1".into());
+    assert_eq!(got[0], serde_json::json!(answered));
+    assert_eq!(got[1], serde_json::json!({"https://a.test/busy": "the server answered 503", "https://a.test/rationed": "the server answered 403"}));
+    assert_eq!(got[2], serde_json::json!(a(&["moves", "new"])));
+    assert_eq!(got[3], serde_json::json!([]));
+    // A redirect to a host that was not allowed is recorded, but not followed.
+    assert_eq!(got[4], serde_json::json!(a(&["signed"])));
+}

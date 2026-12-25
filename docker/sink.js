@@ -49,16 +49,15 @@ dns.on('message', (query, peer) => {
   dns.send(Buffer.concat(parts), peer.port, peer.address);
 });
 
-// Real files fetched earlier, as `<batch>/index.json` beside the files themselves.
+// Real files fetched earlier, as `<batch>/result.json` beside the files themselves.
 const downloads = new Map();
 for (const batch of fs.existsSync('/downloads') ? fs.readdirSync('/downloads') : []) {
-  const index = JSON.parse(fs.readFileSync(`/downloads/${batch}/index.json`, 'utf8'));
+  const { index } = JSON.parse(fs.readFileSync(`/downloads/${batch}/result.json`, 'utf8'));
   for (const [url, saved] of Object.entries(index)) downloads.set(url, { ...saved, file: `/downloads/${batch}/${saved.file}` });
 }
 
-function answer(request, response, url) {
-  const saved = downloads.get(url);
-  if (!saved || !['GET', 'HEAD'].includes(request.method)) return response.end('ok');
+function answer(request, response, saved) {
+  if (!saved) return response.end('ok');
   response.writeHead(saved.status, { ...saved.headers, 'content-length': fs.statSync(saved.file).size });
   if (request.method === 'HEAD') return response.end();
   fs.createReadStream(saved.file).pipe(response);
@@ -87,10 +86,14 @@ function record(request, response) {
     }
     const whole = Buffer.concat([Buffer.from(head.join('\n') + '\n\n'), ...chunks]);
     // Only an ordinary path can be downloaded later: `//other.test/` would name another host.
-    const ordinary = /^\/(?!\/)/.test(request.url);
-    const url = ordinary ? `${request.socket.encrypted ? 'https' : 'http'}://${host}${request.url}` : '';
-    emit({ kind: 'http', host, method: request.method, url, request_b64: whole.toString('base64') });
-    answer(request, response, url);
+    const ordinary = /^\/(?!\/)[^#]*$/.test(request.url);
+    // The one header that decides what a server sends, kept where it is never sent on.
+    const format = request.headers.accept === 'application/octet-stream' ? '#application/octet-stream' : '';
+    const url = ordinary ? `${request.socket.encrypted ? 'https' : 'http'}://${host}${request.url}${format}` : '';
+    const saved = ['GET', 'HEAD'].includes(request.method) ? downloads.get(url) : undefined;
+    // Say when a reply was only a stand-in, because the real one could have led to more.
+    emit({ kind: 'http', host, method: request.method, url, replayed: Boolean(saved), request_b64: whole.toString('base64') });
+    answer(request, response, saved);
   });
 }
 

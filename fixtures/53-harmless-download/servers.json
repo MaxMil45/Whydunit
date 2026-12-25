@@ -1,0 +1,13 @@
+{
+  "https://files.test/tool.js": {
+    "status": 302,
+    "headers": {
+      "location": "https://cdn.test/tool.js?signature=1"
+    }
+  },
+  "https://cdn.test/tool.js?signature=1": {
+    "bodies": [
+      "// tool\nrequire('node:fs').writeFileSync('ready.txt', 'ok');\n"
+    ]
+  }
+}
