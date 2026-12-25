@@ -214,6 +214,8 @@ struct CompactResult {
     exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    output_unreadable: bool,
     behaviours: Vec<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     missing: Vec<usize>,
@@ -283,6 +285,7 @@ pub fn write_runs(file: &Path, runs: &[Record]) -> anyhow::Result<()> {
                 problem: run.result.problem.clone(),
                 exit_code: run.result.exit_code,
                 output: run.result.output.clone(),
+                output_unreadable: run.result.output_unreadable,
                 behaviours: extra,
                 missing,
                 uncaptured: run.result.uncaptured,
@@ -339,6 +342,7 @@ pub fn decode_runs(bytes: &[u8]) -> anyhow::Result<Vec<SavedRecord>> {
                 problem: run.result.problem,
                 exit_code: run.result.exit_code,
                 output: run.result.output,
+                output_unreadable: run.result.output_unreadable,
                 behaviours,
                 uncaptured: run.result.uncaptured,
                 payloads: run.result.payloads,
@@ -533,6 +537,7 @@ mod tests {
                 problem: (i == 9).then(|| "timed out".into()),
                 exit_code: (i != 9).then_some(0),
                 output: (i == 9).then(|| "npm error code 1".into()),
+                output_unreadable: i == 8,
                 behaviours: if i == 9 { BTreeSet::new() } else { behaviours },
                 uncaptured: i == 3,
                 payloads: BTreeMap::from([("x.test".into(), vec![b"hello".to_vec()])]),

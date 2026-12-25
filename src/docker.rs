@@ -19,8 +19,11 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread::{self, sleep},
     time::{Duration, Instant},
 };
@@ -40,6 +43,8 @@ const MAX_OUTPUT_LINES: usize = 15;
 const MAX_OUTPUT_CHARS: usize = 1200;
 const MAX_LINE_CHARS: usize = 300;
 const NPM_LOG_NOTE: &str = "npm error A complete log of this run can be found in:";
+/// Emitted by npm 11 because the image sets `npm_config_nodedir` for native builds.
+const NPM_NODEDIR_WARN: &str = "npm warn Unknown env config \"nodedir\".";
 const POLL: Duration = Duration::from_millis(50);
 /// Docker sometimes fails for a moment, which should not waste an hour of experiments.
 const ATTEMPTS: usize = 3;
@@ -342,7 +347,10 @@ impl DockerRunner {
         }
         let mut result = collect(&output, events, user_of(spec))?;
         if result.exit_code != Some(0) {
-            result.output = target.tail_output();
+            match target.tail_output() {
+                Ok(text) => result.output = text,
+                Err(()) => result.output_unreadable = true,
+            }
         }
         Ok(result)
     }
@@ -417,27 +425,15 @@ impl Container<'_> {
     }
 
     /// Reads a bounded tail of the container's stdout and stderr after it exits.
-    /// Failures here leave the main error intact.
-    fn tail_output(&self) -> Option<String> {
-        let mut child = Command::new(&self.runner.program)
+    fn tail_output(&self) -> Result<Option<String>, ()> {
+        let child = Command::new(&self.runner.program)
             .args(["logs", "--tail", MAX_LOG_LINES, &self.name])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .ok()?;
-        let stdout = child.stdout.take()?;
-        let stderr = child.stderr.take()?;
-        let stop = AtomicBool::new(false);
-        let ((out, out_cut), (err, err_cut)) = thread::scope(|scope| {
-            let out = scope.spawn(|| read_stream_tail(stdout, &stop));
-            let err = scope.spawn(|| read_stream_tail(stderr, &stop));
-            (out.join().unwrap_or_default(), err.join().unwrap_or_default())
-        });
-        if stop.load(Ordering::Relaxed) {
-            let _ = child.kill();
-        }
-        let _ = child.wait();
-        clean_install_output_bytes(&out, out_cut, &err, err_cut)
+            .map_err(|_| ())?;
+        let (out, out_cut, err, err_cut) = read_command_tail(child, MAX_RAW_OUTPUT, MAX_DRAIN_OUTPUT)?;
+        Ok(clean_install_output_bytes(&out, out_cut, &err, err_cut))
     }
 
     /// Returns false if the container is still running when time runs out.
@@ -544,7 +540,47 @@ fn rename_home<'a>(text: &'a str, a: &str, b: &str) -> Cow<'a, str> {
     renamed.into()
 }
 
-fn read_stream_tail(mut reader: impl Read, stop: &AtomicBool) -> (Vec<u8>, bool) {
+fn read_command_tail(mut child: Child, max_raw: usize, max_drain: u64) -> Result<(Vec<u8>, bool, Vec<u8>, bool), ()> {
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(());
+    };
+    let Some(stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(());
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (out_stop, err_stop) = (Arc::clone(&stop), Arc::clone(&stop));
+    let out_handle = thread::spawn(move || read_stream_tail(stdout, &out_stop, max_raw, max_drain));
+    let err_handle = thread::spawn(move || read_stream_tail(stderr, &err_stop, max_raw, max_drain));
+    // Stop the child before joining both readers so a silent sibling pipe cannot hang.
+    let status = loop {
+        if stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            break child.wait();
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => sleep(POLL),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(err);
+            }
+        }
+    };
+    let hit_limit = stop.load(Ordering::Relaxed);
+    let (out, out_cut) = out_handle.join().unwrap_or_default();
+    let (err, err_cut) = err_handle.join().unwrap_or_default();
+    if !hit_limit && !status.is_ok_and(|s| s.success()) {
+        return Err(());
+    }
+    Ok((out, out_cut, err, err_cut))
+}
+
+fn read_stream_tail(mut reader: impl Read, stop: &AtomicBool, max_raw: usize, max_drain: u64) -> (Vec<u8>, bool) {
     let mut kept = Vec::new();
     let mut truncated = false;
     let mut buf = [0u8; 8192];
@@ -558,12 +594,12 @@ fn read_stream_tail(mut reader: impl Read, stop: &AtomicBool) -> (Vec<u8>, bool)
             Ok(n) => {
                 total += n as u64;
                 kept.extend_from_slice(&buf[..n]);
-                if kept.len() > MAX_RAW_OUTPUT * 2 {
-                    let drop_n = kept.len() - MAX_RAW_OUTPUT;
+                if kept.len() > max_raw * 2 {
+                    let drop_n = kept.len() - max_raw;
                     kept.drain(..drop_n);
                     truncated = true;
                 }
-                if total >= MAX_DRAIN_OUTPUT {
+                if total >= max_drain {
                     stop.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -572,12 +608,20 @@ fn read_stream_tail(mut reader: impl Read, stop: &AtomicBool) -> (Vec<u8>, bool)
             Err(_) => break,
         }
     }
-    if kept.len() > MAX_RAW_OUTPUT {
-        let drop_n = kept.len() - MAX_RAW_OUTPUT;
+    if kept.len() > max_raw {
+        let drop_n = kept.len() - max_raw;
         kept.drain(..drop_n);
         truncated = true;
     }
     (kept, truncated)
+}
+
+fn fits_budget(lines: &[String]) -> bool {
+    if lines.len() > MAX_OUTPUT_LINES {
+        return false;
+    }
+    let chars: usize = lines.iter().map(|line| line.chars().count()).sum();
+    chars + lines.len().saturating_sub(1) <= MAX_OUTPUT_CHARS
 }
 
 /// Cleans and bounds hostile stdout/stderr bytes from a failing install.
@@ -591,8 +635,18 @@ fn clean_install_output_bytes(stdout: &[u8], stdout_cut: bool, stderr: &[u8], st
     if lines.is_empty() {
         return None;
     }
-    let useful: Vec<String> = lines.iter().filter(|line| !line.starts_with(NPM_LOG_NOTE)).cloned().collect();
+    let useful: Vec<String> = lines
+        .iter()
+        .filter(|line| !line.starts_with(NPM_LOG_NOTE) && !line.starts_with(NPM_NODEDIR_WARN))
+        .cloned()
+        .collect();
     let lines = if useful.is_empty() { lines } else { useful };
+    let lines = if !fits_budget(&lines) && lines.iter().any(|line| line.starts_with("npm error ")) {
+        let without_warnings: Vec<String> = lines.iter().filter(|line| !line.starts_with("npm warn ")).cloned().collect();
+        if without_warnings.is_empty() { lines } else { without_warnings }
+    } else {
+        lines
+    };
     let start = lines.len().saturating_sub(MAX_OUTPUT_LINES);
     let mut tail: Vec<String> = lines[start..].iter().map(|line| truncate_tail(line, MAX_LINE_CHARS)).collect();
     let mut kept = Vec::new();
@@ -1035,9 +1089,71 @@ mod tests {
         // Streaming tail reader keeps only the tail bytes of a huge stream.
         let huge = format!("{}{}", "z".repeat(MAX_RAW_OUTPUT * 3), "LAST_BYTES");
         let stop = AtomicBool::new(false);
-        let (tail, cut) = read_stream_tail(huge.as_bytes(), &stop);
+        let (tail, cut) = read_stream_tail(huge.as_bytes(), &stop, MAX_RAW_OUTPUT, MAX_DRAIN_OUTPUT);
         assert!(cut && tail.len() == MAX_RAW_OUTPUT && tail.ends_with(b"LAST_BYTES"));
         assert!(!stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn install_output_drops_nodedir_warning_and_prefers_errors_when_tight() {
+        let nodedir = b"npm warn Unknown env config \"nodedir\". This will stop working in the next major version of npm.";
+        assert_eq!(clean_install_output(b"", nodedir).as_deref(), Some(String::from_utf8_lossy(nodedir).as_ref()));
+        let combined = format!("{}\nnpm error code 1\nnpm error missing fake-cmake\n", String::from_utf8_lossy(nodedir));
+        assert_eq!(clean_install_output(b"", combined.as_bytes()).as_deref(), Some("npm error code 1\nnpm error missing fake-cmake"));
+
+        // When space is short, warnings yield to `npm error` lines.
+        let mut tight = String::from("npm error code 1\nnpm error real reason\n");
+        for i in 0..20 {
+            tight.push_str(&format!("npm warn noisy warning {i}\n"));
+        }
+        let cleaned = clean_install_output(b"", tight.as_bytes()).unwrap();
+        assert_eq!(cleaned, "npm error code 1\nnpm error real reason");
+
+        // Warnings alone are never dropped completely.
+        let only_warnings: String = (0..20).map(|i| format!("npm warn only-{i}\n")).collect();
+        let cleaned = clean_install_output(b"", only_warnings.as_bytes()).unwrap();
+        assert!(cleaned.contains("npm warn only-19") && cleaned.lines().count() == MAX_OUTPUT_LINES, "{cleaned}");
+    }
+
+    #[test]
+    fn read_command_tail_kills_child_before_joining_readers() {
+        use std::io::Write;
+        const CHILD_ENV: &str = "WHYDUNIT_TEST_FLOOD_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let mut stdout = std::io::stdout().lock();
+            let chunk = vec![b'x'; 8192];
+            while stdout.write_all(&chunk).is_ok() {}
+            sleep(Duration::from_secs(30));
+            return;
+        }
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "docker::tests::read_command_tail_kills_child_before_joining_readers"])
+            .env(CHILD_ENV, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let (out, out_cut, err, err_cut) = read_command_tail(child, 1024, 32 * 1024).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "hung waiting on fake child: {:?}", started.elapsed());
+        assert!(out_cut && out.len() == 1024 && out.iter().all(|&b| b == b'x'));
+        assert!(!err_cut && err.is_empty());
+    }
+
+    #[test]
+    fn read_command_tail_reports_failed_child() {
+        const CHILD_ENV: &str = "WHYDUNIT_TEST_FAIL_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            std::process::exit(1);
+        }
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "docker::tests::read_command_tail_reports_failed_child"])
+            .env(CHILD_ENV, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(read_command_tail(child, 1024, 32 * 1024).is_err());
     }
 
     #[test]

@@ -81,6 +81,9 @@ pub struct RunResult {
     /// Sanitised tail of the install's output, kept only when a run fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    /// True when the install failed and its container output could not be read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_unreadable: bool,
     pub behaviours: BTreeSet<Behaviour>,
     /// True when something was sent that the fake internet could not record.
     #[serde(default)]

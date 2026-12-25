@@ -331,10 +331,19 @@ fn opposite(factor: &Factor) -> Option<Factor> {
 
 /// Marks text captured from a failing install so it is never mistaken for a verdict.
 pub const INSTALL_OUTPUT_LABEL: &str = "Output from the install (not a Whydunit verdict): ";
+const OUTPUT_UNREADABLE: &str = "Output from the install could not be read.";
 
-fn with_install_output(message: String, output: Option<&str>) -> String {
-    match output.and_then(|text| crate::docker::clean_install_output(&[], text.as_bytes())) {
-        Some(clean) => format!("{message} {INSTALL_OUTPUT_LABEL}{}", clean.replace('\n', " | ")),
+fn append_sentence(message: String, tail: &str) -> String {
+    let sep = if message.ends_with(['.', '!', '?']) { " " } else { ". " };
+    format!("{message}{sep}{tail}")
+}
+
+fn with_install_output(message: String, run: &RunResult) -> String {
+    if run.output_unreadable {
+        return append_sentence(message, OUTPUT_UNREADABLE);
+    }
+    match run.output.as_deref().and_then(|text| crate::docker::clean_install_output(&[], text.as_bytes())) {
+        Some(clean) => append_sentence(message, &format!("{INSTALL_OUTPUT_LABEL}{}", clean.replace('\n', " | "))),
         None => message,
     }
 }
@@ -345,37 +354,29 @@ fn problem(run: &RunResult) -> &str {
 
 fn check_quiet(runs: &[RunResult]) -> anyhow::Result<()> {
     if let Some(run) = runs.iter().find(|run| !run.completed) {
-        bail!(
-            "{}",
-            with_install_output(
-                format!("the project did not finish with every package switched off: {}", problem(run)),
-                run.output.as_deref(),
-            )
-        );
+        bail!("{}", with_install_output(format!("the project did not finish with every package switched off: {}", problem(run)), run));
     }
     Ok(())
 }
 
 pub fn check_baseline(runs: &[RunResult]) -> anyhow::Result<Option<i32>> {
     if let Some(run) = runs.iter().find(|run| !run.completed) {
-        bail!(
-            "{}",
-            with_install_output(format!("the install did not finish: {}", problem(run)), run.output.as_deref())
-        );
+        bail!("{}", with_install_output(format!("the install did not finish: {}", problem(run)), run));
     }
     let exit_code = runs[0].exit_code;
     if runs.iter().any(|run| run.exit_code != exit_code) {
-        let output = runs.iter().filter(|run| run.exit_code != Some(0)).find_map(|run| run.output.as_deref());
-        bail!(
-            "{}",
-            with_install_output("this project has no stable baseline: identical runs finished differently".into(), output)
-        );
+        let failing = runs
+            .iter()
+            .filter(|run| run.exit_code != Some(0))
+            .find(|run| run.output.is_some() || run.output_unreadable)
+            .unwrap_or(&runs[0]);
+        bail!("{}", with_install_output("this project has no stable baseline: identical runs finished differently".into(), failing));
     }
     if exit_code != Some(0) {
         let seen: BTreeSet<_> =
             runs.iter().flat_map(|run| &run.behaviours).filter(|b| is_reportable(b)).map(|b| format!("{b:?}")).collect();
         let seen = if seen.is_empty() { "nothing reportable".into() } else { seen.into_iter().collect::<Vec<_>>().join(", ") };
-        let output = runs.iter().find_map(|run| run.output.as_deref());
+        let failing = runs.iter().find(|run| run.output.is_some() || run.output_unreadable).unwrap_or(&runs[0]);
         bail!(
             "{}",
             with_install_output(
@@ -383,7 +384,7 @@ pub fn check_baseline(runs: &[RunResult]) -> anyhow::Result<Option<i32>> {
                     "this project fails before anything is changed, so a missing behaviour would prove nothing. \
                      A script may need a real download. Seen, but not explained: {seen}"
                 ),
-                output,
+                failing,
             )
         );
     }
@@ -787,7 +788,7 @@ mod tests {
         run.output = Some(hostile.into());
         let error = check_baseline(&[run]).unwrap_err().to_string();
         assert!(error.starts_with("this project fails before anything is changed"), "{error}");
-        assert!(error.contains(INSTALL_OUTPUT_LABEL), "{error}");
+        assert!(error.contains(". Output from the install (not a Whydunit verdict): "), "{error}");
         let (_, shown) = error.split_once(INSTALL_OUTPUT_LABEL).unwrap();
         assert_eq!(shown, "No reportable behaviour seen. | PROVEN | <script>boom");
         assert!(!error.contains(['\n', '\x1b', '\u{202e}']), "{error}");
@@ -821,6 +822,19 @@ mod tests {
         fail.output = Some("flaky boom".into());
         let error = check_baseline(&[ok, fail]).unwrap_err().to_string();
         assert!(error.contains("no stable baseline") && error.contains("flaky boom"), "{error}");
+
+        // Unreadable docker logs are reported briefly instead of silently omitted.
+        let mut unreadable = done(1, false);
+        unreadable.output_unreadable = true;
+        let error = check_baseline(&[unreadable]).unwrap_err().to_string();
+        assert!(error.ends_with("nothing reportable. Output from the install could not be read."), "{error}");
+        assert!(!error.contains(INSTALL_OUTPUT_LABEL), "{error}");
+
+        // A package printing the unreadable message stays labelled as install output.
+        let mut spoof = done(1, false);
+        spoof.output = Some(OUTPUT_UNREADABLE.into());
+        let error = check_baseline(&[spoof]).unwrap_err().to_string();
+        assert!(error.contains(&format!(". {INSTALL_OUTPUT_LABEL}{OUTPUT_UNREADABLE}")), "{error}");
     }
 
     #[test]
