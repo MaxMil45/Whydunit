@@ -11,12 +11,13 @@ use std::{
 };
 use whydunit::{
     baseline::Baseline,
-    conclude::{Conclusions, Recorder, conclude},
+    conclude::{Conclusions, Recorder, conclude, write_runs},
     docker::{self, DockerRunner, Package},
     gate::{Outcome, conditions, passes, run_scenario},
     model::{Factor, Factors, RunResult, RunSpec, Runner},
     receipt::{RETRY_WARNING, printable, render_comparison, report, sarif},
     replay::{conclude_replayed, record, refusal},
+    runs,
     secrets::Secrets,
     verdict::Verdict,
 };
@@ -24,6 +25,7 @@ use whydunit::{
 const USAGE: &str = "\
 Usage: whydunit npm [folder] [options]
        whydunit gate [--only <id>]
+       whydunit runs [delete <name>...]
 
 Options:
   --allow-downloads               record the public files an install asks for, then replay them
@@ -59,6 +61,8 @@ fn main() -> ExitCode {
         ["npm", ref rest @ ..] => NpmOptions::parse(rest).context(USAGE).and_then(|options| npm(&options)),
         ["gate"] => gate(None),
         ["gate", "--only", id] => gate(Some(id)),
+        ["runs"] => list_runs(),
+        ["runs", "delete", ref names @ ..] if !names.is_empty() => delete_runs(names),
         _ => Err(anyhow::anyhow!(USAGE)),
     };
     match result {
@@ -213,7 +217,7 @@ fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
     let packages = &run.packages;
     if packages.is_empty() {
         if let Some(log) = options.log {
-            save(log, &Vec::<()>::new())?;
+            write_runs(Path::new(log), &[])?;
         }
         return Ok(());
     }
@@ -248,7 +252,7 @@ fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
         run.retry = Some(retry_command(options, hosts));
     }
     if let Some(log) = options.log {
-        save(log, &recorder.into_runs())?;
+        write_runs(Path::new(log), &recorder.into_runs())?;
     }
     outcome
 }
@@ -352,6 +356,41 @@ fn gate(only: Option<&str>) -> anyhow::Result<bool> {
     }
     println!("\n{}", summary(&outcomes, passed));
     Ok(passed)
+}
+
+fn format_size(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const KB: f64 = 1024.0;
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MiB", bytes as f64 / MB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn list_runs() -> anyhow::Result<bool> {
+    let folders = runs::list(Path::new("runs"))?;
+    if folders.is_empty() {
+        println!("No saved run folders.");
+        return Ok(true);
+    }
+    let mut total = 0u64;
+    for folder in &folders {
+        total += folder.bytes;
+        let note = if folder.has_link { " (contains link)" } else { "" };
+        println!("{:<16} {:>10}  {:>4} files{note}", folder.name, format_size(folder.bytes), folder.files);
+    }
+    println!("\n{} folders, {} total", folders.len(), format_size(total));
+    Ok(true)
+}
+
+fn delete_runs(names: &[&str]) -> anyhow::Result<bool> {
+    let (count, bytes) = runs::delete(Path::new("runs"), names)?;
+    let noun = if count == 1 { "folder" } else { "folders" };
+    println!("Deleted {count} {noun}, {}.", format_size(bytes));
+    Ok(true)
 }
 
 fn print_outcome(outcome: &Outcome) {

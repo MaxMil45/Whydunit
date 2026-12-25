@@ -51,7 +51,7 @@ pub enum Project {
 }
 
 /// What an experiment was for, so that a saved log can be followed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Stage {
     Download,
@@ -75,16 +75,20 @@ pub struct RunResult {
     /// False when the run timed out, or its evidence is missing or damaged.
     pub completed: bool,
     /// Why the run did not complete.
+    #[serde(default)]
     pub problem: Option<String>,
     pub exit_code: Option<i32>,
     pub behaviours: BTreeSet<Behaviour>,
     /// True when something was sent that the fake internet could not record.
+    #[serde(default)]
     pub uncaptured: bool,
     /// Whole requests received by the fake internet, by host.
     pub payloads: BTreeMap<String, Vec<Vec<u8>>>,
     /// Addresses the code tried to download from.
+    #[serde(default)]
     pub downloads: BTreeSet<String>,
     /// Hosts that were sent a request and gave only a stand-in reply.
+    #[serde(default)]
     pub unanswered: BTreeSet<String>,
 }
 

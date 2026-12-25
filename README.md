@@ -52,7 +52,7 @@ container. Your source code, `.env` and `.npmrc` are not.
 | `--report <file.html>` | Saves a self-contained report you can share or print |
 | `--sarif <file>` | Saves SARIF 2.1.0 for code scanning |
 | `--json <file>` | Saves the full result |
-| `--log <file>` | Saves the raw evidence of every experiment |
+| `--log <file>` | Saves the raw evidence of every experiment (compact deduplicated JSON) |
 
 **Downloads reach real servers.** With `--allow-downloads`, a package chooses the addresses, and a
 web address can carry information. Whydunit refuses private networks and any address that contains a
@@ -175,7 +175,10 @@ files, such as `~/.netrc`, is reported too.
 
 `cargo run --release -- gate` runs small projects with known, harmless planted behaviours and
 scores the answers. It covers packages that only act together, packages that each do the same
-thing, innocent bystanders, and installs that break when a package is removed.
+thing, innocent bystanders, and installs that break when a package is removed. Each run writes
+its logs under `runs/<timestamp>/` (ignored by git). List saved folders with `whydunit runs`,
+and remove specific ones with `whydunit runs delete <name>...`. Nothing is deleted automatically,
+and deleting refuses links or paths outside `runs`.
 
 The [first attempt failed](docs/phase-0-results.md) with three false accusations. Later,
 [six scenarios written to break it](docs/adversarial-round-1.md) found four more faults, and a
