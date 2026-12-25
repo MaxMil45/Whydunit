@@ -1,0 +1,10 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "config-reader": "1.0.0",
+    "temp-user": "1.0.0",
+    "loader": "1.0.0"
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Read": "/home/node/.aws/credentials"
+      },
+      "causes": [
+        [
+          {
+            "Package": "loader"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Connect": "files.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "loader"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Connect": "collect.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "loader"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "files.test": "NotObserved",
+    "collect.test": "TokenFound"
+  },
+  "unsettled": [
+    "collect.test: it was sent something that cannot be replayed, and only got a stand-in reply"
+  ]
+}

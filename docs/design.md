@@ -81,7 +81,7 @@ HTTPS interception now works. Tracing is slow on very large installs; see the ph
 ## 5. Known limits
 
 - Programs can detect tracing or a fake network and behave differently.
-- The fake server cannot supply a real second-stage download, so later behaviour is missed.
+- A second-stage download is only supplied with `--allow-downloads`, and [a replay can hide things](replayed-downloads.md). The report lists each doubt.
 - Programs that pin certificates reveal their destination but not their content.
 - Containers share a kernel, so this is not a safe place for live malware. Demos use harmless planted examples.
 - There may be more causes than the search finds. The report says "at least these causes".

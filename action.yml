@@ -11,7 +11,7 @@ inputs:
     description: Comma-separated hosts approved for real downloads during install
     default: ''
   fail-on-findings:
-    description: Fail for findings or untested cases, only new ones with a baseline
+    description: Fail for findings, untested cases or doubts, only new ones with a baseline
     default: 'true'
   comment:
     description: Keep one summary comment on pull requests (requires pull-requests write)

@@ -25,6 +25,16 @@ pub struct Conclusions {
     /// Where no secret could be recognised in what was sent but it still changed: the
     /// secrets that change it when swapped alone.
     pub depends_on: BTreeMap<String, BTreeSet<String>>,
+    /// Why a real install might not do the same, when downloads were replayed.
+    #[serde(default)]
+    pub unsettled: BTreeSet<String>,
+}
+
+impl Conclusions {
+    /// Whether something was left out or in doubt, so that finding nothing means less.
+    pub fn is_incomplete(&self) -> bool {
+        self.untested.is_some() || !self.unsettled.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

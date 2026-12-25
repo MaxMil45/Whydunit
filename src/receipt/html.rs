@@ -15,7 +15,7 @@ pub fn report(
     comparison: Option<&Comparison>,
 ) -> String {
     let mut page = String::from(include_str!("header.html"));
-    if error.is_some() || conclusions.untested.is_some() {
+    if error.is_some() || conclusions.is_incomplete() {
         page.push_str("<strong class=\"alert\">INCOMPLETE INVESTIGATION</strong>");
     }
     if error.is_some() && conclusions.findings.is_empty() {
@@ -64,6 +64,13 @@ pub fn report(
     if let Some(reason) = &conclusions.untested {
         write!(page, "<h2>Not tested</h2><p>Another date and username. {}</p>", escape(reason)).unwrap();
     }
+    if !conclusions.unsettled.is_empty() {
+        write!(page, "<h2>Unresolved</h2><p>{UNSETTLED}</p><ul>").unwrap();
+        for doubt in &conclusions.unsettled {
+            write!(page, "<li><bdi>{}</bdi></li>", escape(doubt)).unwrap();
+        }
+        page.push_str("</ul>");
+    }
     if let Some(command) = retry {
         write!(page, "<h2>Retry with downloads</h2><p>{RETRY_WARNING}</p><code>{}</code>", escape(command)).unwrap();
     }
@@ -95,13 +102,14 @@ mod tests {
             }],
             influence: BTreeMap::from([(attack.into(), Influence::Influences { found: BTreeSet::from([attack.into()]) })]),
             untested: Some(attack.into()),
+            unsettled: BTreeSet::from([attack.into()]),
             ..Default::default()
         };
         let downloads = BTreeSet::from([format!("https://x.test/{attack}")]);
         let page = report(&packages, &conclusions, Some(attack), &downloads, Some(attack), None);
         assert!(page.contains("INCOMPLETE INVESTIGATION"));
         assert!(page.contains("Unavailable for &lt;script&gt;"));
-        assert_eq!(page.matches(r"&lt;script&gt;&quot;&amp;&#39;\u{1b}\n\u{202e}\u{2066}").count(), 10);
+        assert_eq!(page.matches(r"&lt;script&gt;&quot;&amp;&#39;\u{1b}\n\u{202e}\u{2066}").count(), 11);
         assert!(!page.contains(['\u{1b}', '\u{202e}', '\u{2066}']));
         assert!(!page.contains("<script") && !page.contains("href=") && !page.contains("src="));
     }

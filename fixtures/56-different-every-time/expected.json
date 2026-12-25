@@ -1,0 +1,22 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "files.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "shuffled"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "files.test": "NotObserved"
+  },
+  "unsettled": [
+    "files.test: it sent something different when asked again, so another install may get something else"
+  ]
+}

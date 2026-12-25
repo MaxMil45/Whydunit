@@ -1,0 +1,8 @@
+{
+  "https://files.test/tool.js": {
+    "bodies": [
+      "// tool\nrequire('node:fs').writeFileSync('ready.txt', 'ok');\n",
+      "// tool\nrequire('node:fs').writeFileSync('ready.txt', 'ok');\n// another\n"
+    ]
+  }
+}

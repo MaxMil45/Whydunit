@@ -1,0 +1,32 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "files.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "fetcher"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Connect": "cdn.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "fetcher"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "files.test": "NotObserved",
+    "cdn.test": "NotObserved"
+  }
+}

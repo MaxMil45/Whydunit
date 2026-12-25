@@ -34,11 +34,13 @@ pub struct Comparison {
     /// Keyed by install path so consumers never have to parse the display strings.
     pub previous_versions: BTreeMap<String, String>,
     pub new_untested: bool,
+    /// Doubts about replayed downloads that were not there before.
+    pub new_unsettled: BTreeSet<String>,
 }
 
 impl Comparison {
     pub fn fails(&self) -> bool {
-        !self.new.is_empty() || self.new_untested
+        !self.new.is_empty() || self.new_untested || !self.new_unsettled.is_empty()
     }
 
     pub fn label(&self, behaviour: &Behaviour) -> &'static str {
@@ -108,6 +110,7 @@ impl Baseline {
         let mut previous: BTreeMap<_, _> = old.findings.iter().map(|f| (&f.behaviour, f)).collect();
         let mut result = Comparison {
             new_untested: current.untested.is_some() && current.untested != old.untested,
+            new_unsettled: current.unsettled.difference(&old.unsettled).cloned().collect(),
             ..Default::default()
         };
         for finding in &current.findings {
@@ -265,6 +268,11 @@ mod tests {
         assert!(baseline.compare(&[], &changed).fails());
         baseline.conclusions = changed.clone();
         assert!(!baseline.compare(&[], &changed).fails());
+        changed.unsettled.insert("x.test: changed".into());
+        assert!(baseline.compare(&[], &changed).fails());
+        baseline.conclusions = changed.clone();
+        changed.unsettled.clear();
+        assert!(!baseline.compare(&[], &baseline.conclusions).fails() && !baseline.compare(&[], &changed).fails());
     }
 
     #[test]

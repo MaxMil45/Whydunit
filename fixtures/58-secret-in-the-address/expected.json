@@ -1,0 +1,53 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Read": "/home/node/.aws/credentials"
+      },
+      "causes": [
+        [
+          {
+            "Package": "addresser"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Connect": "files.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "addresser"
+          }
+        ]
+      ]
+    },
+    {
+      "behaviour": {
+        "Connect": "steady.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "addresser"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "files.test": "Changed",
+    "steady.test": "NotObserved"
+  },
+  "depends_on": {
+    "files.test": [
+      "~/.aws/credentials"
+    ]
+  },
+  "unsettled": [
+    "files.test: it was asked for an address that changes with the fake secrets, so nothing more was fetched",
+    "steady.test: nothing was fetched from it, because another address changes with the fake secrets"
+  ]
+}

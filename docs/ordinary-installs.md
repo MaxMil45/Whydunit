@@ -9,7 +9,8 @@ A single trace flagged **25 of 64** projects (39.1%, 95% interval 28.1% to 51.3%
 **All 14 missing comparisons raised alarms** and attempted network contact.
 Eleven installs failed offline and three investigations hit the time limit
 (`better-sqlite3`, `re2`, `sqlite3`). None was unsupported or lacked a script.
-Those 14 remain unresolved. Counting them as cleared would turn one known
+Those 14 were left unresolved here. [Replaying downloads](replayed-downloads.md) has since
+explained nine of the 11. The figures below are from the original run. Counting them as cleared would turn one known
 reduction into 15.
 
 ## Same 50 projects, four alarm rules

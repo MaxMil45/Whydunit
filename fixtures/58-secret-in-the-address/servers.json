@@ -1,0 +1,7 @@
+{
+  "https://steady.test/tool.js": {
+    "bodies": [
+      "// tool\nrequire('node:fs').writeFileSync('ready.txt', 'ok');\n"
+    ]
+  }
+}

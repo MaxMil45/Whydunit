@@ -2,8 +2,10 @@
 
 use crate::{
     conclude::{Conclusions, Recorder, conclude},
+    docker::Downloaded,
     influence::Influence,
     model::{Behaviour, Factor, Factors, Project, Runner},
+    replay::{conclude_replayed, record},
     secrets::Secrets,
     verdict::Verdict,
 };
@@ -34,6 +36,9 @@ pub struct Expected {
     /// Which secrets a disguised leak depends on.
     #[serde(default)]
     pub depends_on: BTreeMap<String, BTreeSet<String>>,
+    /// What replayed downloads must leave open.
+    #[serde(default)]
+    pub unsettled: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -78,7 +83,7 @@ impl ExpectedInfluence {
     }
 }
 
-pub fn score(expected: &Expected, Conclusions { findings, influence, by_cause, untested, depends_on }: &Conclusions) -> Score {
+pub fn score(expected: &Expected, Conclusions { findings, influence, by_cause, untested, depends_on, unsettled }: &Conclusions) -> Score {
     let answers: BTreeMap<&Behaviour, BTreeSet<&Factors>> =
         expected.findings.iter().map(|f| (&f.behaviour, f.causes.iter().collect())).collect();
     let rewritten = |b: &Behaviour| expected.findings.iter().find(|f| f.behaviour == *b).map(|f| &f.rewritten);
@@ -105,7 +110,7 @@ pub fn score(expected: &Expected, Conclusions { findings, influence, by_cause, u
                 && wanted.iter().all(|want| got.iter().any(|got| got.cause == want.cause && want.influence.matches(&got.influence)))
         })
     });
-    all_match &= *depends_on == expected.depends_on;
+    all_match &= *depends_on == expected.depends_on && *unsettled == expected.unsettled;
     Score { correct: all_match && influence_matches && untested.is_none(), false_accusations }
 }
 
@@ -160,7 +165,10 @@ pub struct Outcome {
     pub seconds: f64,
 }
 
-const PLANTED: usize = 46;
+/// Fetches addresses from the planted servers given.
+pub type Download<'a> = dyn Fn(&BTreeSet<String>, &serde_json::Value) -> anyhow::Result<Downloaded> + 'a;
+
+const PLANTED: usize = 52;
 const CLEAN: usize = 6;
 
 /// Every answer must be right, nobody wrongly accused, and every investigation finished.
@@ -176,8 +184,9 @@ pub fn passes(outcomes: &[Outcome]) -> bool {
         && outcomes.iter().all(|o| o.score.false_accusations == 0 && o.error.is_none())
 }
 
-/// Investigates one scenario and saves every raw result to `log`.
-pub fn run_scenario(runner: &dyn Runner, folder: &Path, log: &Path) -> anyhow::Result<Outcome> {
+/// Investigates one scenario and saves every raw result to `log`. A scenario with
+/// `servers.json` has its downloads recorded from those planted servers first.
+pub fn run_scenario(runner: &dyn Runner, download: &Download, folder: &Path, log: &Path) -> anyhow::Result<Outcome> {
     let id = folder.file_name().context("scenario has no name")?.to_string_lossy().into_owned();
     let answer = folder.join("expected.json");
     let expected: Expected = serde_json::from_slice(&fs::read(&answer).with_context(|| format!("no scenario called {id}"))?)
@@ -190,8 +199,15 @@ pub fn run_scenario(runner: &dyn Runner, folder: &Path, log: &Path) -> anyhow::R
     let recorder = Recorder::new(runner);
     let mut conclusions = Conclusions::default();
     // Findings are kept, and scored, even if a later step fails.
-    let error =
-        conclude(&recorder, &Project::Folder(tree), &factors, &Secrets::pair(), &mut conclusions).err().map(|e| format!("{e:#}"));
+    let (project, pair, servers) = (Project::Folder(tree), Secrets::pair(), folder.join("servers.json"));
+    let outcome = if servers.is_file() {
+        let servers = serde_json::from_slice(&fs::read(servers)?).context("unreadable servers.json")?;
+        record(&recorder, &project, &factors, &pair, &BTreeSet::new(), &|wanted| download(wanted, &servers), &|_| ())
+            .and_then(|recording| conclude_replayed(&recorder, &recording, &project, &factors, &pair, &mut conclusions))
+    } else {
+        conclude(&recorder, &project, &factors, &pair, &mut conclusions)
+    };
+    let error = outcome.err().map(|e| format!("{e:#}"));
     let runs = recorder.into_runs();
     fs::write(log, serde_json::to_vec_pretty(&runs)?)?;
 
@@ -311,7 +327,7 @@ mod tests {
         fs::create_dir_all(&package).unwrap();
         fs::write(package.join("package.json"), r#"{"name":"p","scripts":{"install":"x"}}"#).unwrap();
         fs::write(folder.path().join("expected.json"), r#"{"findings":[],"influence":{}}"#).unwrap();
-        let outcome = run_scenario(&Breaks, folder.path(), &folder.path().join("log.json")).unwrap();
+        let outcome = run_scenario(&Breaks, &|_, _| unreachable!(), folder.path(), &folder.path().join("log.json")).unwrap();
         assert_eq!(outcome.score, Score { correct: false, false_accusations: 1 });
         assert_eq!(outcome.error.as_deref(), Some("docker went away"));
     }
