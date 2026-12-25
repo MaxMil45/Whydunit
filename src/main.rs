@@ -11,11 +11,13 @@ use std::{
 };
 use whydunit::{
     baseline::Baseline,
+    compare::compare,
     conclude::{Conclusions, Recorder, conclude, write_runs},
     docker::{self, DockerRunner, Package},
     gate::{Outcome, conditions, passes, run_scenario},
+    lockfile::{Locked, explain, locked},
     model::{Factor, Factors, RunResult, RunSpec, Runner},
-    receipt::{RETRY_WARNING, printable, render_comparison, report, sarif},
+    receipt::{RETRY_WARNING, printable, render_changes, render_comparison, report, sarif},
     replay::{conclude_replayed, record, refusal},
     runs,
     secrets::Secrets,
@@ -24,6 +26,7 @@ use whydunit::{
 
 const USAGE: &str = "\
 Usage: whydunit npm [folder] [options]
+       whydunit compare <old.json> <new.json> [--json <file>]
        whydunit gate [--only <id>]
        whydunit runs [delete <name>...]
 
@@ -59,6 +62,10 @@ fn main() -> ExitCode {
             Ok(true)
         }
         ["npm", ref rest @ ..] => NpmOptions::parse(rest).context(USAGE).and_then(|options| npm(&options)),
+        ["compare", old, new] if ![old, new].iter().any(|file| file.starts_with('-')) => compare_results(old, new, None),
+        ["compare", old, new, "--json", json] if ![old, new, json].iter().any(|file| file.starts_with('-')) => {
+            compare_results(old, new, Some(json))
+        }
         ["gate"] => gate(None),
         ["gate", "--only", id] => gate(Some(id)),
         ["runs"] => list_runs(),
@@ -137,6 +144,7 @@ fn save(file: &str, contents: &impl Serialize) -> anyhow::Result<()> {
 #[derive(Default)]
 struct Run {
     packages: Vec<Package>,
+    locked: Option<BTreeMap<String, Locked>>,
     conclusions: Conclusions,
     downloaded: BTreeSet<String>,
     retry: Option<String>,
@@ -158,7 +166,7 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
     let mut run = Run::default();
     let outcome = investigate(options, &mut run);
     let failed = outcome.as_ref().err().map(|error| format!("{error:#}"));
-    let Run { packages, conclusions, downloaded, retry } = &run;
+    let Run { packages, locked, conclusions, downloaded, retry } = &run;
     // A stopped investigation cannot establish that a previous finding is gone.
     let comparison = baseline.filter(|_| outcome.is_ok()).map(|b| b.compare(packages, conclusions));
     if let Some(json) = options.json {
@@ -166,12 +174,14 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
             "version": env!("CARGO_PKG_VERSION"),
             "error": failed,
             "packages": packages,
+            "locked": locked,
             "findings": conclusions.findings,
             "influence": conclusions.influence,
             "by_cause": conclusions.by_cause,
             "untested": conclusions.untested,
             "depends_on": conclusions.depends_on,
             "unsettled": conclusions.unsettled,
+            "processes": conclusions.processes,
             "downloads": downloaded,
             "comparison": comparison,
         });
@@ -205,15 +215,35 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
     Ok(!options.fail_on_findings || !findings)
 }
 
+/// Compares two saved results. Needs no container, and runs nothing.
+fn compare_results(old: &str, new: &str, json: Option<&str>) -> anyhow::Result<bool> {
+    let load = |file: &str| Baseline::load(file).with_context(|| format!("could not use {file}"));
+    let (before, after) = (load(old)?, load(new)?);
+    let changes = compare(&before, &after);
+    if let Some(json) = json {
+        check_writable(json)?;
+        let output = fs::canonicalize(json)?;
+        if output == fs::canonicalize(old)? || output == fs::canonicalize(new)? {
+            bail!("choose a separate path for the output file");
+        }
+        save(json, &changes)?;
+    }
+    print!("{}", render_changes(&changes));
+    if changes.stopped() {
+        bail!("an investigation did not finish, so this comparison is incomplete");
+    }
+    Ok(true)
+}
+
 fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
+    let folder = Path::new(options.folder.unwrap_or("."));
+    let lock = fs::read_to_string(folder.join("package-lock.json")).unwrap_or_default();
+    run.locked = locked(&lock);
     let runner = DockerRunner::new(REAL_RUN_LIMIT)?;
     eprintln!("Downloading packages without running them...");
-    let folder = Path::new(options.folder.unwrap_or("."));
     let fetched = runner.fetch(folder)?;
     run.packages.clone_from(&fetched.packages);
-    if let Ok(lock) = fs::read_to_string(folder.join("package-lock.json")) {
-        whydunit::lockfile::explain(&lock, &mut run.packages);
-    }
+    explain(&lock, &mut run.packages);
     let packages = &run.packages;
     if packages.is_empty() {
         if let Some(log) = options.log {

@@ -3,6 +3,7 @@
 use crate::{
     conclude::Conclusions,
     docker::Package,
+    lockfile::Locked,
     influence::Influence,
     model::{Behaviour, Factor},
     verdict::{Finding, REPEATS, Verdict},
@@ -15,12 +16,14 @@ use std::{collections::{BTreeMap, BTreeSet}, fs};
 pub struct Baseline {
     version: String,
     #[serde(deserialize_with = "Option::deserialize")]
-    error: Option<String>,
-    packages: Vec<Package>,
-    #[serde(rename = "downloads")]
-    _downloads: BTreeSet<String>,
+    pub(crate) error: Option<String>,
+    pub(crate) packages: Vec<Package>,
+    pub(crate) downloads: BTreeSet<String>,
+    /// Every copy in the lockfile. Missing in results saved before this was recorded.
+    #[serde(default)]
+    pub(crate) locked: Option<BTreeMap<String, Locked>>,
     #[serde(flatten)]
-    conclusions: Conclusions,
+    pub(crate) conclusions: Conclusions,
 }
 
 #[derive(Default, Serialize)]
@@ -58,50 +61,59 @@ impl Comparison {
 
 impl Baseline {
     pub fn read(path: &str) -> anyhow::Result<Self> {
-        let contents = fs::read(path).with_context(|| format!("could not read baseline {path}"))?;
-        let saved: Self = serde_json::from_slice(&contents).context("invalid baseline JSON")?;
-        ensure!(saved.version == env!("CARGO_PKG_VERSION"), "baseline version must be {}", env!("CARGO_PKG_VERSION"));
+        let saved = Self::load(path).with_context(|| format!("could not use baseline {path}"))?;
         ensure!(saved.error.is_none(), "baseline investigation did not finish");
+        Ok(saved)
+    }
+
+    /// Also accepts a result that stopped early. Callers must check `error`.
+    pub fn load(path: &str) -> anyhow::Result<Self> {
+        let contents = fs::read(path).context("could not read the file")?;
+        let mut saved: Self = serde_json::from_slice(&contents).context("invalid result JSON")?;
+        ensure!(saved.version == env!("CARGO_PKG_VERSION"), "the result must come from version {}", env!("CARGO_PKG_VERSION"));
+        if saved.error.is_some() {
+            saved.conclusions.forget_secrets();
+        }
         saved.validate()?;
         Ok(saved)
     }
 
     fn validate(&self) -> anyhow::Result<()> {
         let packages: BTreeSet<_> = self.packages.iter().map(|p| &p.location).collect();
-        ensure!(packages.len() == self.packages.len(), "duplicate package in baseline");
+        ensure!(packages.len() == self.packages.len(), "duplicate package in result");
         let c = &self.conclusions;
-        ensure!(!packages.is_empty() || (c.findings.is_empty() && c.untested.is_none()), "baseline has no packages to test");
+        ensure!(!packages.is_empty() || (c.findings.is_empty() && c.untested.is_none()), "the result has no packages to test");
         let mut seen = BTreeSet::new();
         let mut contacts = BTreeSet::new();
         for finding in &c.findings {
-            ensure!(seen.insert(&finding.behaviour), "duplicate finding in baseline");
+            ensure!(seen.insert(&finding.behaviour), "duplicate finding in result");
             if let Behaviour::Connect(host) = &finding.behaviour {
                 contacts.insert(host);
             }
             match &finding.verdict {
                 Verdict::Proven { causes } => {
-                    ensure!(!causes.is_empty(), "missing cause in baseline");
+                    ensure!(!causes.is_empty(), "missing cause in result");
                     for cause in causes {
-                        ensure!(cause.iter().any(|f| matches!(f, Factor::Package(_))), "missing package in baseline cause");
+                        ensure!(cause.iter().any(|f| matches!(f, Factor::Package(_))), "missing package in cause");
                         for factor in cause {
                             if let Factor::Package(p) = factor {
-                                ensure!(packages.contains(p), "unknown package in baseline cause");
+                                ensure!(packages.contains(p), "unknown package in cause");
                             }
                         }
                     }
                     if let Behaviour::Connect(host) = &finding.behaviour && c.influence.contains_key(host) && causes.len() > 1 {
-                        let each = c.by_cause.get(host).context("missing per-cause secret results in baseline")?;
+                        let each = c.by_cause.get(host).context("missing per-cause secret results in result")?;
                         ensure!(each.len() == causes.len() && causes.iter().all(|cause| each.iter().any(|e| &e.cause == cause)),
-                            "wrong per-cause secret results in baseline");
+                            "wrong per-cause secret results in result");
                     }
                 }
-                Verdict::Intermittent { seen } => ensure!((1..REPEATS).contains(&usize::from(*seen)), "invalid run count in baseline"),
-                Verdict::Inconclusive { reason } => ensure!(!reason.is_empty(), "missing reason in baseline"),
+                Verdict::Intermittent { seen } => ensure!((1..REPEATS).contains(&usize::from(*seen)), "invalid run count in result"),
+                Verdict::Inconclusive { reason } => ensure!(!reason.is_empty(), "missing reason in result"),
             }
         }
         ensure!(c.influence.keys().all(|h| contacts.contains(h))
             && c.by_cause.keys().chain(c.depends_on.keys()).all(|h| c.influence.contains_key(h)),
-            "unmatched secret result in baseline");
+            "unmatched secret result in result");
         Ok(())
     }
 
@@ -152,13 +164,13 @@ fn same_cause(before: &Finding, now: &Finding) -> bool {
 }
 
 #[derive(PartialEq)]
-enum SecretChange {
+pub(crate) enum SecretChange {
     Same,
     Resolved,
     Review,
 }
 
-fn secret_change(key: &Behaviour, old: &Conclusions, current: &Conclusions) -> SecretChange {
+pub(crate) fn secret_change(key: &Behaviour, old: &Conclusions, current: &Conclusions) -> SecretChange {
     let Behaviour::Connect(host) = key else { return SecretChange::Same };
     let each = |c: &Conclusions| -> BTreeMap<_, Influence> {
         c.by_cause.get(host).into_iter().flatten().map(|one| (one.cause.clone(), one.influence.clone())).collect()

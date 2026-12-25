@@ -109,6 +109,8 @@ pub struct Investigation {
     pub places: Vec<Factors>,
     /// Why the clock and username could not be changed, if they could not.
     pub untested: Option<String>,
+    /// Programs started, and whether every run of some surrounding started them.
+    pub processes: BTreeMap<String, bool>,
 }
 
 pub fn investigate(runner: &dyn Runner, project: &Project, all: &Factors, secrets: &Secrets) -> anyhow::Result<Investigation> {
@@ -135,6 +137,7 @@ pub fn investigate(runner: &dyn Runner, project: &Project, all: &Factors, secret
             Err(error) => return Err(error),
         }
     }
+    let processes = programs(&baselines);
     let noise: BTreeSet<Behaviour> =
         quiet.into_iter().flatten().flat_map(|run| run.behaviours).filter(is_reportable).collect();
 
@@ -211,7 +214,19 @@ pub fn investigate(runner: &dyn Runner, project: &Project, all: &Factors, secret
         let rewritten = if matches!(verdict, Verdict::Proven { .. }) { lab.rewritten(&places, &causes) } else { BTreeSet::new() };
         findings.push(Finding { behaviour: behaviour.clone(), verdict, rewritten });
     }
-    Ok(Investigation { findings, places, untested })
+    Ok(Investigation { findings, places, untested, processes })
+}
+
+fn programs(baselines: &[Vec<RunResult>]) -> BTreeMap<String, bool> {
+    let mut programs = BTreeMap::new();
+    for runs in baselines {
+        for behaviour in runs.iter().flat_map(|run| &run.behaviours) {
+            if let Behaviour::Exec(program) = behaviour {
+                *programs.entry(program.clone()).or_default() |= runs.iter().all(|run| run.behaviours.contains(behaviour));
+            }
+        }
+    }
+    programs
 }
 
 /// Searches each surrounding where the behaviour was seen on its own. One search over
@@ -582,6 +597,13 @@ mod tests {
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].behaviour, contact());
         findings.remove(0).verdict
+    }
+
+    #[test]
+    fn programs_are_steady_if_every_run_of_one_surrounding_starts_them() {
+        let run = |names: &[&str]| RunResult { behaviours: names.iter().map(|n| Behaviour::Exec((*n).into())).collect(), ..Default::default() };
+        let found = programs(&[vec![run(&["sh", "x1"]), run(&["sh"])], vec![run(&["cc"]), run(&["cc", "sh"])]]);
+        assert_eq!(found, BTreeMap::from([("sh".into(), true), ("cc".into(), true), ("x1".into(), false)]));
     }
 
     #[test]

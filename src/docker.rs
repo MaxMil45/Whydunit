@@ -297,6 +297,9 @@ pub struct Package {
     pub location: String,
     pub name: String,
     pub version: String,
+    /// The text of each script npm runs on install. Missing in older saved results.
+    #[serde(default)]
+    pub scripts: Option<BTreeMap<String, String>>,
     pub chain: Option<crate::lockfile::Chain>,
 }
 

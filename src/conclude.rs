@@ -32,12 +32,23 @@ pub struct Conclusions {
     /// Why a real install might not do the same, when downloads were replayed.
     #[serde(default)]
     pub unsettled: BTreeSet<String>,
+    /// Programs started with every package on, and whether every run of some setup did so.
+    /// No cause is looked for. Missing if nothing ran or an older version saved the result.
+    #[serde(default)]
+    pub processes: Option<BTreeMap<String, bool>>,
 }
 
 impl Conclusions {
     /// Whether something was left out or in doubt, so that finding nothing means less.
     pub fn is_incomplete(&self) -> bool {
         self.untested.is_some() || !self.unsettled.is_empty()
+    }
+
+    /// An investigation that stopped early may hold only some of these.
+    pub fn forget_secrets(&mut self) {
+        self.influence.clear();
+        self.by_cause.clear();
+        self.depends_on.clear();
     }
 }
 
@@ -49,9 +60,10 @@ pub struct CauseInfluence {
 
 /// Fills in `conclusions` as it goes, so that a late failure does not lose earlier work.
 pub fn conclude(runner: &dyn Runner, project: &Project, factors: &Factors, pair: &[Secrets; 2], conclusions: &mut Conclusions) -> anyhow::Result<()> {
-    let Investigation { findings, places, untested } = investigate(runner, project, factors, &pair[0])?;
+    let Investigation { findings, places, untested, processes } = investigate(runner, project, factors, &pair[0])?;
     conclusions.findings = findings;
     conclusions.untested = untested;
+    conclusions.processes = Some(processes);
     let contacts: Vec<(&String, &Verdict)> = conclusions
         .findings
         .iter()
@@ -490,7 +502,7 @@ mod tests {
     #[test]
     fn a_quiet_project_needs_no_secret_test() {
         let found = concluded(&[p("a")], |_, _| vec![]);
-        assert_eq!(found, Conclusions::default());
+        assert_eq!(found, Conclusions { processes: Some(BTreeMap::new()), ..Default::default() });
     }
 
     fn saved_from(runs: &[Record]) -> Vec<SavedRecord> {

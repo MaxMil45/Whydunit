@@ -35,6 +35,51 @@ fn resolve<'a>(entries: &'a Map<String, Value>, mut from: &str, name: &str) -> O
     }
 }
 
+/// One installed copy as the lockfile describes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Locked {
+    pub version: String,
+    /// The checksum, or the commit for a git dependency.
+    pub contents: Option<String>,
+}
+
+/// Every copy in the lockfile by install path, including those with no install script.
+pub fn locked(contents: &str) -> Option<BTreeMap<String, Locked>> {
+    fn describe(entry: &Value) -> Locked {
+        let text = |key: &str| entry[key].as_str();
+        // The rest of a git address is left out, since it can hold a password.
+        let commit = || text("resolved").or(text("version")).and_then(|url| url.rsplit_once('#')).map(|(_, commit)| commit);
+        let version = text("version").unwrap_or("?");
+        Locked {
+            version: if version.contains(':') && !version.starts_with("npm:") { "?".into() } else { version.into() },
+            contents: text("integrity").or_else(commit).map(Into::into),
+        }
+    }
+    fn nested(entries: &Map<String, Value>, prefix: &str, found: &mut BTreeMap<String, Locked>) {
+        for (name, entry) in entries {
+            let location = format!("{prefix}{name}");
+            if let Some(inner) = entry["dependencies"].as_object() {
+                nested(inner, &format!("{location}/node_modules/"), found);
+            }
+            found.insert(location, describe(entry));
+        }
+    }
+    let lock: Value = serde_json::from_str(contents.trim_start_matches('\u{feff}')).ok()?;
+    let mut found = BTreeMap::new();
+    match lock["lockfileVersion"].as_u64()? {
+        1 => nested(lock["dependencies"].as_object().unwrap_or(&Map::new()), "", &mut found),
+        2 | 3 => {
+            for (path, entry) in lock["packages"].as_object()? {
+                if let Some(location) = path.strip_prefix("node_modules/") {
+                    found.insert(location.into(), describe(entry));
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(found)
+}
+
 type Parents<'a> = BTreeMap<&'a str, Vec<&'a str>>;
 
 pub fn explain(contents: &str, packages: &mut [Package]) {
@@ -95,6 +140,23 @@ mod tests {
         let mut package: Package = serde_json::from_value(json!({"location": location, "name": "lie", "version": "1"})).unwrap();
         explain(&lock.to_string(), std::slice::from_mut(&mut package));
         package.chain
+    }
+
+    #[test]
+    fn every_locked_copy_is_listed_without_addresses() {
+        let new = json!({"lockfileVersion": 3, "packages": {
+            "": {"version": "9"},
+            "node_modules/a": {"version": "1.0.0", "integrity": "sha512-x"},
+            "node_modules/a/node_modules/g": {"version": "2.0.0", "resolved": "git+https://user:pass@x.test/g.git#abc"},
+        }});
+        let old = json!({"lockfileVersion": 1, "dependencies": {"a": {"version": "1.0.0", "integrity": "sha512-x", "dependencies": {
+            "g": {"version": "git+https://user:pass@x.test/g.git#abc"}}}}});
+        let (new, old) = (locked(&new.to_string()).unwrap(), locked(&old.to_string()).unwrap());
+        assert_eq!(new.keys().collect::<Vec<_>>(), ["a", "a/node_modules/g"]);
+        assert_eq!(new["a"], old["a"]);
+        assert_eq!(new["a/node_modules/g"].contents.as_deref(), Some("abc"));
+        assert_eq!((old["a/node_modules/g"].version.as_str(), &old["a/node_modules/g"].contents), ("?", &Some("abc".into())));
+        assert_eq!(locked("{"), None);
     }
 
     #[test]

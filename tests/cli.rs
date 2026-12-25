@@ -15,7 +15,7 @@ fn says_when_docker_is_not_running() {
 
 #[test]
 fn explains_usage() {
-    for args in [&[][..], &["nope"], &["gate", "--only"], &["runs", "delete"], &["npm", "--json"], &["npm", "a", "b"], &["npm", "--nope"]] {
+    for args in [&[][..], &["nope"], &["gate", "--only"], &["runs", "delete"], &["npm", "--json"], &["npm", "a", "b"], &["npm", "--nope"], &["compare", "a"], &["compare", "a", "--json"]] {
         let (code, message) = whydunit(args);
         assert_eq!(code, Some(2));
         assert!(message.contains("Usage: whydunit npm [folder]"), "{message}");
@@ -123,4 +123,32 @@ fn baseline_is_checked_before_docker_or_output_files() {
     assert!(message.contains("separate paths"));
     assert_eq!(std::fs::read_to_string(file).unwrap(), valid.to_string());
     assert!(check().1.contains("Docker is not running"));
+}
+
+#[test]
+fn compares_two_saved_results_without_docker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (old, new, out) = (path("old.json"), path("new.json"), path("out.json"));
+    let mut value = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"), "error": null, "downloads": [], "packages": [], "findings": [],
+        "locked": {"a": {"version": "1.0.0", "contents": null}},
+        "influence": {}, "by_cause": {}, "untested": null, "depends_on": {}
+    });
+    std::fs::write(&old, value.to_string()).unwrap();
+    value["locked"]["a"]["version"] = "2.0.0".into();
+    std::fs::write(&new, value.to_string()).unwrap();
+    assert_eq!(whydunit(&["compare", &old, &new, "--json", &out]).0, Some(0));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(saved["dependencies"][0]["location"], "a");
+    assert_eq!(saved["dependencies"][0]["after"]["version"], "2.0.0");
+
+    let (code, message) = whydunit(&["compare", &old, &new, "--json", &new]);
+    assert!(code == Some(2) && message.contains("separate path"), "{message}");
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), value.to_string());
+
+    value["error"] = "aborted".into();
+    std::fs::write(&new, value.to_string()).unwrap();
+    let (code, message) = whydunit(&["compare", &old, &new]);
+    assert!(code == Some(2) && message.contains("incomplete"), "{message}");
 }

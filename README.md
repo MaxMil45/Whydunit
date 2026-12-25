@@ -67,6 +67,54 @@ If an offline install fails, check the suggested hosts before retrying. If the c
 `<hosts>`, fill in only hosts you have verified. An incomplete report keeps whatever evidence was
 available. Review package names, file paths and download URLs before sharing it.
 
+## Compare two versions
+
+To see how an upgrade changes what happens on install, save a result before and after it:
+
+```sh
+whydunit npm . --json old.json
+npm install tool@2 --package-lock-only
+whydunit npm . --json new.json
+whydunit compare old.json new.json
+```
+
+An example of what it prints, shortened, with made-up packages:
+
+```text
+Behaviours: 1 new, 0 gone, 0 changed, 1 unsure, 1 in both
+
+DEPENDENCIES THAT DIFFER
+  helper  1.0.0 -> 1.1.0
+  tool  1.0.0 -> 2.0.0
+2 dependencies differ, and a difference below may come from any of them. Only a proven cause names a package.
+
+INSTALL SCRIPTS
+  ADDED    helper  postinstall: node setup.js
+
+NEW  CONTACTS  stats.test
+  Cause     helper 1.1.0
+  Evidence  present 5/5 runs with this alone, 0/5 without it
+  Version   helper  1.0.0 -> 1.1.0
+
+UNSURE: seen in only one result, with no proven cause, so it may just vary between runs
+  CONTACTS  mirror7.test  (new only)
+```
+
+`compare` only reads the two files, so it needs no Docker and runs no package code. Add
+`--json <file>` for the full comparison. It lists contacts, files, install scripts, programs
+started in every run of some setup, and every dependency that differs in the lockfile. No cause
+is looked for when a program is started.
+
+Something missing from one result is called **new** or **gone** only if that result was complete.
+If an investigation stopped early, left something untested or replayed downloads, the comparison
+says `INCOMPLETE COMPARISON` and marks such differences **unsure**. It exits with 2 if either
+investigation stopped early. Gone means not seen in the tested runs, not that it can never happen.
+Results saved before this command existed do not hold the lockfile, script text or programs, and
+the comparison says so. Use the same options for both results.
+
+This differs from `--baseline`, which checks a new run against findings you have already accepted
+and can fail a build.
+
 ## Use in CI
 
 Run `whydunit npm . --json whydunit-baseline.json`, review the findings and commit the file

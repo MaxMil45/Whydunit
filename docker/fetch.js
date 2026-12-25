@@ -31,7 +31,11 @@ function scan(modules, prefix) {
       const scripts = contents.scripts ?? {};
       const builds = contents.gypfile !== false && fs.existsSync(path.join(folder, 'binding.gyp'));
       if (scripts.preinstall || scripts.install || scripts.postinstall || builds) {
-        found.push({ location, name: text(contents.name, location), version: text(contents.version, '?') });
+        const wanted = ['preinstall', 'install', 'postinstall'].filter((name) => typeof scripts[name] === 'string' && scripts[name]);
+        const kept = Object.fromEntries(wanted.map((name) => [name, scripts[name]]));
+        // npm fills this in when there is something to compile and no script for it.
+        if (builds && !kept.preinstall && !kept.install) kept.install = 'node-gyp rebuild';
+        found.push({ location, name: text(contents.name, location), version: text(contents.version, '?'), scripts: kept });
       }
     }
     scan(path.join(folder, 'node_modules'), `${location}/node_modules/`);
