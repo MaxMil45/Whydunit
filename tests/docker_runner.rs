@@ -299,6 +299,7 @@ fn fetches_a_real_project_and_switches_its_scripts() {
     let fetched = runner.fetch(folder.path()).unwrap();
     assert_eq!(fetched.packages.len(), 1);
     assert_eq!((fetched.packages[0].location.as_str(), fetched.packages[0].version.as_str()), ("esbuild", "0.25.0"));
+    assert_eq!(fetched.packages[0].scripts, Some([("postinstall".into(), "node install.js".into())].into()));
     let all = BTreeSet::from([Factor::Package("esbuild".into())]);
     let ran = |enabled| {
         let spec =

@@ -83,7 +83,7 @@ impl ExpectedInfluence {
     }
 }
 
-pub fn score(expected: &Expected, Conclusions { findings, influence, by_cause, untested, depends_on, unsettled }: &Conclusions) -> Score {
+pub fn score(expected: &Expected, Conclusions { findings, influence, by_cause, untested, depends_on, unsettled, processes: _ }: &Conclusions) -> Score {
     let answers: BTreeMap<&Behaviour, BTreeSet<&Factors>> =
         expected.findings.iter().map(|f| (&f.behaviour, f.causes.iter().collect())).collect();
     let rewritten = |b: &Behaviour| expected.findings.iter().find(|f| f.behaviour == *b).map(|f| &f.rewritten);

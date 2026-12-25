@@ -2,6 +2,8 @@
 
 mod html;
 pub use html::report;
+mod compare;
+pub use compare::render_changes;
 mod sarif;
 pub use sarif::sarif;
 
@@ -397,7 +399,7 @@ mod tests {
 
     fn package(location: &str) -> Package {
         let name = location.rsplit("node_modules/").next().unwrap().to_owned();
-        Package { location: location.into(), name, version: "1.2.3".into(), chain: None }
+        Package { location: location.into(), name, version: "1.2.3".into(), scripts: None, chain: None }
     }
 
     fn set(names: &[&str]) -> Factors {
