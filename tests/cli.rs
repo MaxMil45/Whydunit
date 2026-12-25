@@ -1,8 +1,10 @@
 use std::process::Command;
 
+const NO_DOCKER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+
 fn whydunit(args: &[&str]) -> (Option<i32>, String) {
-    // An empty PATH means the docker program cannot be found.
-    let out = Command::new(env!("CARGO_BIN_EXE_whydunit")).args(args).env("PATH", "").output().unwrap();
+    // No docker program is there. An empty PATH would mean the current folder on Linux, which holds one named docker.
+    let out = Command::new(env!("CARGO_BIN_EXE_whydunit")).args(args).env("PATH", NO_DOCKER).output().unwrap();
     (out.status.code(), String::from_utf8(out.stderr).unwrap())
 }
 
