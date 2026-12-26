@@ -40,8 +40,10 @@ Six offline scenarios (`65` to `70`) were run on unchanged `main` (`d9194fb`) an
 
 ## How it works now
 
-- The container image includes `git`. During download (`docker/fetch.js`), `npm ci --ignore-scripts`
-  also sets `npm_config_ignore_scripts=true`, disables terminal prompts and disables git hooks.
+- The container image includes `git`. During download (`docker/fetch.js`), `docker/no-git-prepare.js`
+  stops `pacote` from spawning `npm install` inside a git dependency's temp clone folder (so neither
+  scripts nor `devDependencies` fetches happen online). It also sets `--ignore-scripts`,
+  `npm_config_ignore_scripts=true`, disables terminal prompts and disables git hooks.
   No package code runs with internet access.
 - `docker/prepare.js` finds git dependencies from `package-lock.json` (lockfile versions 1, 2 and 3)
   and reads their `preprepare`, `prepare` and `postprepare` scripts. Regular tarball dependencies

@@ -5,20 +5,25 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { readGitDependencies, readPrepareScripts } = require('/opt/whydunit/prepare.js');
 
+const NPM = '/usr/local/lib/node_modules/npm/bin/npm-cli.js';
 for (const file of ['package.json', 'package-lock.json']) fs.copyFileSync(`/input/${file}`, `/work/${file}`);
-const result = spawnSync('npm', ['ci', '--ignore-scripts', '--no-fund', '--no-audit'], {
-  cwd: '/work',
-  env: {
-    ...process.env,
-    npm_config_ignore_scripts: 'true',
-    GIT_TERMINAL_PROMPT: '0',
-    GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_COUNT: '1',
-    GIT_CONFIG_KEY_0: 'core.hooksPath',
-    GIT_CONFIG_VALUE_0: '/dev/null',
+const result = spawnSync(
+  process.execPath,
+  ['--require', '/opt/whydunit/no-git-prepare.js', NPM, 'ci', '--ignore-scripts', '--no-fund', '--no-audit'],
+  {
+    cwd: '/work',
+    env: {
+      ...process.env,
+      npm_config_ignore_scripts: 'true',
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.hooksPath',
+      GIT_CONFIG_VALUE_0: '/dev/null',
+    },
+    stdio: ['ignore', 2, 2], // stdout is reserved for the list
   },
-  stdio: ['ignore', 2, 2], // stdout is reserved for the list
-});
+);
 if (result.status !== 0) process.exit(1);
 fs.rmSync('/home/node/.npm', { recursive: true, force: true });
 
