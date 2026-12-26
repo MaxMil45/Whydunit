@@ -2,7 +2,7 @@
 FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 # Compilers are here because some packages build native code when installed.
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
-      strace nftables openssl ca-certificates python3 make g++ \
+      strace nftables openssl ca-certificates python3 make g++ git \
     && rm -rf /var/lib/apt/lists/*
 # npm 12 blocks install scripts by default, which would hide the behaviour under test.
 RUN test "$(npm --version | cut -d. -f1)" = 11
@@ -15,7 +15,7 @@ RUN mkdir -p /opt/whydunit/ca/private && cd /opt/whydunit/ca \
     && cp ca.pem /usr/local/share/ca-certificates/whydunit.crt && update-ca-certificates >/dev/null
 ENV npm_config_update_notifier=false npm_config_audit=false npm_config_fund=false \
     NODE_EXTRA_CA_CERTS=/opt/whydunit/ca/ca.pem npm_config_nodedir=/usr/local
-COPY sink.js entry.js switch.js fetch.js download.js clock.c /opt/whydunit/
+COPY sink.js entry.js switch.js fetch.js download.js prepare.js no-git-prepare.js run.js clock.c /opt/whydunit/
 RUN cd /opt/whydunit && gcc -shared -fPIC -O2 -Wall -Werror -o clock.so clock.c
 # The evidence in /out belongs to root, so the code under test cannot read or change it.
 RUN mkdir -p /input /work /files /out && chown node:node /work /files && chmod 700 /out

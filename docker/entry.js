@@ -98,18 +98,26 @@ const syscalls = [
 ].join(',');
 // The project's own scripts are left out: its source files are not here for them to use.
 const skipped = ['/work', ...config.disabled.map((location) => `/work/node_modules/${location}`)];
+const { findGitPreparePackages } = require('/opt/whydunit/prepare.js');
+const gitPrepare = findGitPreparePackages('/work', new Set(config.packages));
+const command = gitPrepare.length > 0
+  ? ['node', '/opt/whydunit/run.js']
+  : ['node', '--require', '/opt/whydunit/switch.js', NPM, 'rebuild'];
+const input = gitPrepare.length > 0
+  ? JSON.stringify({ skipped, gitPrepare })
+  : JSON.stringify(skipped);
 const before = snapshot();
 const result = spawnSync(
   'strace',
   [
     '-u', config.user, '--seccomp-bpf', '-ff', '-y', '-s', '4096', '--absolute-timestamps=format:unix,precision:ns',
     '-e', `trace=${syscalls}`, '-o', '/out/trace',
-    'node', '--require', '/opt/whydunit/switch.js', NPM, 'rebuild',
+    ...command,
   ],
   {
     cwd: '/work',
     env: { ...process.env, HOME, USER: config.user, LOGNAME: config.user, ...config.env },
-    input: JSON.stringify(skipped),
+    input,
     stdio: ['pipe', 'inherit', 'inherit'],
   },
 );
