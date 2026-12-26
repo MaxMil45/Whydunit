@@ -1,0 +1,272 @@
+name: Probe npm 11 prepare scripts
+on:
+  push:
+    branches: [fix/prepare-scripts]
+    paths:
+      - .github/workflows/probe-npm.yml
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Run npm 11 prepare probe inside pinned base image
+        run: |
+          IMAGE="node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202"
+          docker run --rm --network none "$IMAGE" sh -c '
+            echo "node=$(node --version) npm=$(npm --version) git=$(command -v git || echo MISSING)"
+            node -e "
+              const fs = require(\"fs\");
+              const p = \"/usr/local/lib/node_modules/npm/node_modules/pacote/lib/git.js\";
+              console.log(\"pacote git.js has ignoreScripts check:\", fs.readFileSync(p, \"utf8\").includes(\"ignoreScripts\"));
+              const f = \"/usr/local/lib/node_modules/npm/node_modules/pacote/lib/fetcher.js\";
+              console.log(\"pacote fetcher.js has ignore-scripts:\", fs.readFileSync(f, \"utf8\").includes(\"ignore-scripts\"));
+              const r = \"/usr/local/lib/node_modules/npm/node_modules/@npmcli/arborist/lib/arborist/rebuild.js\";
+              console.log(\"arborist rebuild.js prepare only links:\", fs.readFileSync(r, \"utf8\").includes(\"type === \x27links\x27\"));
+              console.log(\"pacote version:\", require(\"/usr/local/lib/node_modules/npm/node_modules/pacote/package.json\").version);
+              console.log(\"arborist version:\", require(\"/usr/local/lib/node_modules/npm/node_modules/@npmcli/arborist/package.json\").version);
+            "
+          '
+          docker run --rm "$IMAGE" sh -c '
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends git >/dev/null 2>&1
+            git config --global user.name test
+            git config --global user.email test@example.invalid
+            git config --global init.defaultBranch main
+            cat << "EOF" > /tmp/probe.js
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { execFileSync, spawnSync } = require("node:child_process");
+
+          const REPOS = "/tmp/repos";
+          fs.mkdirSync(REPOS, { recursive: true });
+          const LOG = "/tmp/probe.log";
+
+          function makeGitRepo(name, pkg, files = {}) {
+            const work = path.join(REPOS, name + "-work");
+            const bare = path.join(REPOS, name + ".git");
+            fs.mkdirSync(work, { recursive: true });
+            fs.writeFileSync(path.join(work, "package.json"), JSON.stringify(pkg, null, 2));
+            for (const [f, content] of Object.entries(files)) {
+              const fp = path.join(work, f);
+              fs.mkdirSync(path.dirname(fp), { recursive: true });
+              fs.writeFileSync(fp, content);
+            }
+            const g = (args, cwd = work) => execFileSync("git", args, { cwd, stdio: "pipe" }).toString().trim();
+            g(["init"]);
+            g(["add", "."]);
+            g(["commit", "-m", "init"]);
+            const sha = g(["rev-parse", "HEAD"]);
+            execFileSync("git", ["clone", "--bare", work, bare], { stdio: "pipe" });
+            return { url: `git+file://${bare}`, sha, ref: `git+file://${bare}#${sha}` };
+          }
+
+          const logger = (tag, extra = "") => `
+            const fs = require("node:fs");
+            const e = process.env;
+            fs.appendFileSync("/tmp/probe.log", JSON.stringify({
+              tag: ${JSON.stringify(tag)},
+              cwd: process.cwd(),
+              event: e.npm_lifecycle_event,
+              script: e.npm_lifecycle_script,
+              cmd: e.npm_command,
+              pkg: e.npm_package_name,
+              resolved: e.npm_package_resolved,
+              pkg_json: e.npm_package_json,
+              no_prepare: e._PACOTE_NO_PREPARE_,
+              ignore_scripts: e.npm_config_ignore_scripts,
+              has_token: !!e.NPM_TOKEN,
+              token: e.NPM_TOKEN || null,
+              has_home_secret: fs.existsSync((e.HOME || "") + "/.npmrc"),
+            }) + "\\n");
+            ${extra}
+          `;
+
+          // A local helper tarball to act as a devDependency with no internet
+          const helperDir = path.join(REPOS, "helper-dev");
+          fs.mkdirSync(helperDir, { recursive: true });
+          fs.writeFileSync(path.join(helperDir, "package.json"), JSON.stringify({ name: "helper-dev", version: "1.0.0", main: "index.js" }));
+          fs.writeFileSync(path.join(helperDir, "index.js"), "module.exports = \"DEV_OK\";");
+          const helperTgz = path.join(REPOS, "helper-dev-1.0.0.tgz");
+          execFileSync("tar", ["-czf", helperTgz, "-C", REPOS, "helper-dev"]);
+
+          // A regular (non-git) tarball dep with prepare
+          const regDir = path.join(REPOS, "reg-prep-pkg");
+          fs.mkdirSync(path.join(regDir, "package"), { recursive: true });
+          fs.writeFileSync(path.join(regDir, "package/package.json"), JSON.stringify({ name: "reg-prep", version: "1.0.0", scripts: { prepare: "node p.js" } }));
+          fs.writeFileSync(path.join(regDir, "package/p.js"), logger("reg-prep"));
+          const regTgz = path.join(REPOS, "reg-prep-1.0.0.tgz");
+          execFileSync("tar", ["-czf", regTgz, "-C", regDir, "package"]);
+
+          const gitPrep = makeGitRepo("git-prep", { name: "git-prep", version: "1.0.0", scripts: { prepare: "node p.js" } }, {
+            "p.js": logger("git-prep", "fs.writeFileSync(\"built.txt\", \"ok\");"),
+            "index.js": "module.exports = 1;",
+          });
+          const gitAll = makeGitRepo("git-all", {
+            name: "git-all", version: "1.0.0",
+            scripts: {
+              preinstall: "node pre.js", install: "node inst.js", postinstall: "node post.js",
+              preprepare: "node preprep.js", prepare: "node prep.js", postprepare: "node postprep.js",
+              prepack: "node prepack.js", postpack: "node postpack.js", build: "node build.js",
+            },
+          }, {
+            "pre.js": logger("git-all:preinstall"),
+            "inst.js": logger("git-all:install"),
+            "post.js": logger("git-all:postinstall"),
+            "preprep.js": logger("git-all:preprepare"),
+            "prep.js": logger("git-all:prepare"),
+            "postprep.js": logger("git-all:postprepare"),
+            "prepack.js": logger("git-all:prepack"),
+            "postpack.js": logger("git-all:postpack"),
+            "build.js": logger("git-all:build"),
+          });
+          const gitOptOk = makeGitRepo("git-opt-ok", { name: "git-opt-ok", version: "1.0.0", scripts: { prepare: "node p.js" } }, {
+            "p.js": logger("git-opt-ok"),
+          });
+          const gitOptFail = makeGitRepo("git-opt-fail", { name: "git-opt-fail", version: "1.0.0", scripts: { prepare: "node p.js" } }, {
+            "p.js": logger("git-opt-fail", "process.exit(1);"),
+          });
+          const gitNoPrep = makeGitRepo("git-no-prep", { name: "git-no-prep", version: "1.0.0" }, {
+            "index.js": "module.exports = 1;",
+          });
+          const gitChild = makeGitRepo("git-child", { name: "git-child", version: "1.0.0", scripts: { prepare: "node p.js" } }, {
+            "p.js": logger("git-child"),
+          });
+          const gitParent = makeGitRepo("git-parent", {
+            name: "git-parent", version: "1.0.0",
+            dependencies: { "git-child": gitChild.ref },
+          }, {
+            "index.js": "module.exports = 1;",
+          });
+          const gitDevDep = makeGitRepo("git-devdep", {
+            name: "git-devdep", version: "1.0.0",
+            devDependencies: { "helper-dev": `file:${helperTgz}` },
+            scripts: { prepare: "node p.js" },
+          }, {
+            "p.js": logger("git-devdep", "const v = require(\"helper-dev\"); fs.writeFileSync(\"built.txt\", v);"),
+          });
+          const gitDevDepWithPrep = makeGitRepo("git-devdep-prep", {
+            name: "git-devdep-prep", version: "1.0.0",
+            devDependencies: { "git-child": gitChild.ref },
+            scripts: { prepare: "node p.js" },
+          }, {
+            "p.js": logger("git-devdep-prep", "fs.writeFileSync(\"built.txt\", \"ok\");"),
+          });
+
+          const gitPrepNoDep = makeGitRepo("git-prep-nodep", { name: "git-prep-nodep", version: "1.0.0", scripts: { prepare: "node p.js" } }, {
+            "p.js": logger("git-prep-nodep"),
+          });
+
+          // Create spy require hook to see npm run-script and child processes
+          fs.writeFileSync("/tmp/spy.js", `
+            const fs = require("node:fs");
+            const rs = require.resolve("/usr/local/lib/node_modules/npm/node_modules/@npmcli/run-script");
+            const orig = require(rs);
+            require.cache[rs].exports = Object.assign(async (opts) => {
+              fs.appendFileSync("/tmp/spy.log", JSON.stringify({ event: opts.event, path: opts.path, cmd: opts.env?.npm_command }) + "\\n");
+              return orig(opts);
+            }, orig);
+          `);
+
+          function makeProj(name, pkg) {
+            const dir = path.join("/tmp/proj", name);
+            fs.rmSync(dir, { recursive: true, force: true });
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify(pkg, null, 2));
+            const r = spawnSync("npm", ["install", "--package-lock-only", "--no-fund", "--no-audit"], {
+              cwd: dir, stdio: "pipe", encoding: "utf8",
+              env: { ...process.env, HOME: "/tmp/home-lock", npm_config_cache: "/tmp/cache-lock" },
+            });
+            if (r.status !== 0) {
+              console.log(`LOCKFAIL ${name}: ${r.stderr}`);
+            }
+            return dir;
+          }
+
+          function runCase(label, dir, cmd, extraEnv = {}, useSpy = false) {
+            fs.rmSync(LOG, { force: true });
+            fs.rmSync("/tmp/spy.log", { force: true });
+            const home = `/tmp/home-${label.replace(/[^a-z0-9]/gi, "_")}`;
+            const cache = `/tmp/cache-${label.replace(/[^a-z0-9]/gi, "_")}`;
+            fs.rmSync(home, { recursive: true, force: true });
+            fs.rmSync(cache, { recursive: true, force: true });
+            fs.mkdirSync(home, { recursive: true });
+            fs.writeFileSync(path.join(home, ".npmrc"), "FAKE_SECRET_123\n");
+            fs.rmSync(path.join(dir, "node_modules"), { recursive: true, force: true });
+            const nodeArgs = useSpy ? ["--require", "/tmp/spy.js", "/usr/local/lib/node_modules/npm/bin/npm-cli.js", ...cmd] : ["/usr/local/lib/node_modules/npm/bin/npm-cli.js", ...cmd];
+            const r = spawnSync("node", nodeArgs, {
+              cwd: dir, encoding: "utf8",
+              env: { ...process.env, HOME: home, npm_config_cache: cache, NPM_TOKEN: "FAKE_TOK_ABC", ...extraEnv },
+            });
+            const entries = fs.existsSync(LOG) ? fs.readFileSync(LOG, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : [];
+            const spy = fs.existsSync("/tmp/spy.log") ? fs.readFileSync("/tmp/spy.log", "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : [];
+            const nm = fs.existsSync(path.join(dir, "node_modules")) ? fs.readdirSync(path.join(dir, "node_modules")).filter(x => !x.startsWith(".")) : [];
+            console.log(`=== CASE: ${label} (exit=${r.status}) ===`);
+            console.log("node_modules:", JSON.stringify(nm));
+            for (const e of entries) console.log("LOG:", JSON.stringify(e));
+            if (useSpy) for (const s of spy) console.log("SPY:", JSON.stringify(s));
+            if (r.status !== 0) console.log("STDERR:", r.stderr.trim().split("\n").slice(-5).join(" | "));
+            if (entries.length === 0) console.log("LOG: (none)");
+          }
+
+          fs.mkdirSync("/tmp/home-lock", { recursive: true });
+
+          // 1. Regular git dep with prepare
+          const p1 = makeProj("p1", { name: "app", version: "1.0.0", dependencies: { "git-prep": gitPrep.ref } });
+          runCase("1a_normal_ci_git_prep", p1, ["ci", "--no-fund", "--no-audit"], {}, true);
+          runCase("1b_ignore_scripts_ci_git_prep", p1, ["ci", "--ignore-scripts", "--no-fund", "--no-audit"], {}, true);
+          runCase("1c_env_ignore_scripts_ci_git_prep", p1, ["ci", "--no-fund", "--no-audit"], { npm_config_ignore_scripts: "true" }, true);
+          runCase("1d_rebuild_after_ignore_scripts", p1, ["rebuild"], {}, true);
+
+          // 2. Git dep with all lifecycle scripts
+          const p2 = makeProj("p2", { name: "app", version: "1.0.0", dependencies: { "git-all": gitAll.ref } });
+          runCase("2a_normal_ci_git_all", p2, ["ci", "--no-fund", "--no-audit"], {}, true);
+          runCase("2b_ignore_scripts_ci_git_all", p2, ["ci", "--ignore-scripts", "--no-fund", "--no-audit"], {}, true);
+
+          // 3. Optional git dep (succeeds)
+          const p3 = makeProj("p3", { name: "app", version: "1.0.0", optionalDependencies: { "git-opt-ok": gitOptOk.ref } });
+          runCase("3a_normal_ci_opt_ok", p3, ["ci", "--no-fund", "--no-audit"]);
+          runCase("3b_ignore_scripts_ci_opt_ok", p3, ["ci", "--ignore-scripts", "--no-fund", "--no-audit"]);
+
+          // 4. Optional git dep (prepare exits 1)
+          const p4 = makeProj("p4", { name: "app", version: "1.0.0", optionalDependencies: { "git-opt-fail": gitOptFail.ref } });
+          runCase("4a_normal_ci_opt_fail", p4, ["ci", "--no-fund", "--no-audit"]);
+          runCase("4b_ignore_scripts_ci_opt_fail", p4, ["ci", "--ignore-scripts", "--no-fund", "--no-audit"]);
+
+          // 5. Git dep with no prepare
+          const p5 = makeProj("p5", { name: "app", version: "1.0.0", dependencies: { "git-no-prep": gitNoPrep.ref } });
+          runCase("5a_normal_ci_no_prep", p5, ["ci", "--no-fund", "--no-audit"]);
+
+          // 6. Nested git dep (git-parent -> git-child)
+          const p6 = makeProj("p6", { name: "app", version: "1.0.0", dependencies: { "git-parent": gitParent.ref } });
+          runCase("6a_normal_ci_nested", p6, ["ci", "--no-fund", "--no-audit"]);
+          runCase("6b_ignore_scripts_ci_nested", p6, ["ci", "--ignore-scripts", "--no-fund", "--no-audit"]);
+
+          // 7. Git dep with devDependency needed for prepare
+          const p7 = makeProj("p7", { name: "app", version: "1.0.0", dependencies: { "git-devdep": gitDevDep.ref } });
+          runCase("7a_normal_ci_devdep", p7, ["ci", "--no-fund", "--no-audit"]);
+          runCase("7b_ignore_scripts_ci_devdep", p7, ["ci", "--ignore-scripts", "--no-fund", "--no-audit"]);
+          runCase("7c_offline_ci_devdep", p7, ["ci", "--offline", "--no-fund", "--no-audit"]);
+
+          // 8. Regular tarball dep with prepare
+          const p8 = makeProj("p8", { name: "app", version: "1.0.0", dependencies: { "reg-prep": `file:${regTgz}` } });
+          runCase("8a_normal_ci_reg_prep", p8, ["ci", "--no-fund", "--no-audit"]);
+
+          // 9. Rebuild on already-installed git-prep
+          runCase("9a_rebuild_clean_git_prep", p1, ["ci", "--ignore-scripts", "--no-fund", "--no-audit"]);
+          const rb = spawnSync("node", ["--require", "/tmp/spy.js", "/usr/local/lib/node_modules/npm/bin/npm-cli.js", "rebuild"], {
+            cwd: p1, encoding: "utf8", env: { ...process.env, HOME: "/tmp/home-rb", npm_config_cache: "/tmp/cache-rb", NPM_TOKEN: "FAKE_TOK_ABC" },
+          });
+          console.log("=== CASE: 9b_rebuild_after_ci ===", "exit=", rb.status, "built=", fs.existsSync(path.join(p1, "node_modules/git-prep/built.txt")),
+            "log=", fs.existsSync(LOG) ? fs.readFileSync(LOG, "utf8").trim() : "(none)",
+            "spy=", fs.existsSync("/tmp/spy.log") ? fs.readFileSync("/tmp/spy.log", "utf8").trim() : "(none)");
+
+          // 10. Check lockfile contents for git-prep and git-opt-fail
+          console.log("LOCKFILE p1:", fs.readFileSync(path.join(p1, "package-lock.json"), "utf8"));
+          console.log("LOCKFILE p4:", fs.readFileSync(path.join(p4, "package-lock.json"), "utf8"));
+
+          // 11. Check git-prep installed via offline flag
+          runCase("11a_offline_ci_git_prep", p1, ["ci", "--offline", "--no-fund", "--no-audit"]);
+          EOF
+            node /tmp/probe.js
+          '
