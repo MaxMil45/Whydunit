@@ -275,6 +275,14 @@ fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
     run.packages.clone_from(&fetched.packages);
     explain(&lock, &mut run.packages);
     let packages = &run.packages;
+    for package in packages.iter().filter(|p| !p.missing_dev_dependencies.is_empty()) {
+        eprintln!(
+            "Warning: {} {} is a git dependency with a prepare script, and its devDependencies ({}) are not installed offline.",
+            printable(&package.name),
+            printable(&package.version),
+            printable(&package.missing_dev_dependencies.join(", ")),
+        );
+    }
     if packages.is_empty() {
         if let Some(log) = options.log {
             write_runs(Path::new(log), &[])?;

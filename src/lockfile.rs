@@ -3,7 +3,7 @@
 use crate::docker::Package;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chain {
@@ -41,6 +41,56 @@ pub struct Locked {
     pub version: String,
     /// The checksum, or the commit for a git dependency.
     pub contents: Option<String>,
+}
+
+/// True when a lockfile `resolved` value (or version 1 `version`) names a git repository.
+pub fn is_git_resolved(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    if ["github:", "gitlab:", "bitbucket:", "gist:", "git://"].iter().any(|prefix| lower.starts_with(prefix)) {
+        return true;
+    }
+    lower.strip_prefix("git+").and_then(|rest| rest.split_once("://")).is_some_and(|(scheme, _)| {
+        let mut chars = scheme.bytes();
+        chars.next().is_some_and(|b| b.is_ascii_alphabetic())
+            && chars.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+    })
+}
+
+/// Install paths below `node_modules` for git dependencies in the lockfile.
+pub fn git_locations(contents: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let Ok(lock) = serde_json::from_str::<Value>(contents.trim_start_matches('\u{feff}')) else { return found };
+    match lock["lockfileVersion"].as_u64() {
+        Some(1) => {
+            fn nested(entries: &Map<String, Value>, prefix: &str, found: &mut BTreeSet<String>) {
+                for (name, entry) in entries {
+                    let location = format!("{prefix}{name}");
+                    if entry["version"].as_str().is_some_and(is_git_resolved) {
+                        found.insert(location.clone());
+                    }
+                    if let Some(inner) = entry["dependencies"].as_object() {
+                        nested(inner, &format!("{location}/node_modules/"), found);
+                    }
+                }
+            }
+            if let Some(deps) = lock["dependencies"].as_object() {
+                nested(deps, "", &mut found);
+            }
+        }
+        Some(2 | 3) => {
+            if let Some(entries) = lock["packages"].as_object() {
+                for (path, entry) in entries {
+                    if let Some(location) = path.strip_prefix("node_modules/")
+                        && entry["resolved"].as_str().is_some_and(is_git_resolved)
+                    {
+                        found.insert(location.to_owned());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    found
 }
 
 /// Every copy in the lockfile by install path, including those with no install script.
@@ -140,6 +190,46 @@ mod tests {
         let mut package: Package = serde_json::from_value(json!({"location": location, "name": "lie", "version": "1"})).unwrap();
         explain(&lock.to_string(), std::slice::from_mut(&mut package));
         package.chain
+    }
+
+    #[test]
+    fn finds_git_locations_across_lockfile_versions() {
+        for url in [
+            "git+file:///tmp/repo.git#abc",
+            "git+https://example.test/repo.git#abc",
+            "git+ssh://git@example.test/repo.git#abc",
+            "git://example.test/repo.git#abc",
+            "github:org/repo#abc",
+            "GITLAB:org/repo#abc",
+            "bitbucket:org/repo#abc",
+            "gist:12345",
+        ] {
+            assert!(is_git_resolved(url), "{url}");
+        }
+        for url in [
+            "https://registry.npmjs.org/a/-/a-1.0.0.tgz",
+            "file:../local",
+            "1.0.0",
+            "npm:other@1.0.0",
+            "git+://bad",
+        ] {
+            assert!(!is_git_resolved(url), "{url}");
+        }
+        let v3 = json!({"lockfileVersion": 3, "packages": {
+            "": {},
+            "node_modules/reg": {"version": "1.0.0", "resolved": "https://registry.npmjs.org/reg/-/reg-1.0.0.tgz"},
+            "node_modules/g": {"version": "1.0.0", "resolved": "git+file:///tmp/g.git#111"},
+            "node_modules/p/node_modules/nested": {"version": "1.0.0", "resolved": "git+https://example.test/n.git#222"},
+        }});
+        assert_eq!(git_locations(&format!("\u{feff}{v3}")), BTreeSet::from(["g".into(), "p/node_modules/nested".into()]));
+        let v1 = json!({"lockfileVersion": 1, "dependencies": {
+            "reg": {"version": "1.0.0"},
+            "p": {"version": "1.0.0", "dependencies": {
+                "nested": {"version": "git+file:///tmp/n.git#333"},
+            }},
+        }});
+        assert_eq!(git_locations(&v1.to_string()), BTreeSet::from(["p/node_modules/nested".into()]));
+        assert!(git_locations("{").is_empty());
     }
 
     #[test]

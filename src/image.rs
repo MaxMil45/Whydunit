@@ -3,13 +3,15 @@
 
 use std::{fs, io, path::Path, sync::OnceLock};
 
-const FILES: [(&str, &str); 7] = [
+const FILES: [(&str, &str); 9] = [
     ("Dockerfile", include_str!("../docker/Dockerfile")),
     ("sink.js", include_str!("../docker/sink.js")),
     ("entry.js", include_str!("../docker/entry.js")),
     ("switch.js", include_str!("../docker/switch.js")),
     ("fetch.js", include_str!("../docker/fetch.js")),
     ("download.js", include_str!("../docker/download.js")),
+    ("prepare.js", include_str!("../docker/prepare.js")),
+    ("run.js", include_str!("../docker/run.js")),
     ("clock.c", include_str!("../docker/clock.c")),
 ];
 

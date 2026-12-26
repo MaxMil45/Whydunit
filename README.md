@@ -267,6 +267,7 @@ It names who did it, and does not cut false alarms. Eleven installs failed witho
 - Code can detect that it is being watched and behave itself.
 - Only the install scripts of dependencies are run. The project's own scripts, and code that runs when
   a package is imported, are not.
+- A git dependency's `prepare` script runs offline without its own `devDependencies`. [What was tested](docs/prepare-scripts.md).
 - "Only together" can mean that one package reacts to another, not that both are at fault. Check what
   each one does.
 - Containers are not a safe place for live malware. Do not use it for that.
