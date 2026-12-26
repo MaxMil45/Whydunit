@@ -62,7 +62,7 @@ pub fn report(
         write!(page, "<h2>Where the investigation stopped</h2><p>{}</p>", escape(message)).unwrap();
     }
     if let Some(reason) = &conclusions.untested {
-        write!(page, "<h2>Not tested</h2><p>Another date and username. {}</p>", escape(reason)).unwrap();
+        write!(page, "<h2>Not tested</h2><p>{}</p>", escape(reason)).unwrap();
     }
     if !conclusions.unsettled.is_empty() {
         write!(page, "<h2>Unresolved</h2><p>{UNSETTLED}</p><ul>").unwrap();

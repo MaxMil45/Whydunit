@@ -141,7 +141,7 @@ fn gaps(name: &str, side: &Baseline) -> impl Iterator<Item = String> {
         .as_ref()
         .map(|e| format!("The {name} investigation stopped early: {e}"));
     let untested = c.untested.as_ref().map(|reason| {
-        format!("The {name} result did not test another date and username: {reason}")
+        format!("The {name} result left something untested: {reason}")
     });
     let replayed = (!side.downloads.is_empty()).then(|| {
         format!(

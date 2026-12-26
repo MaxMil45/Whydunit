@@ -29,7 +29,7 @@ def changes(result):
     yield f"{len(new)} new, {len(changed)} changed, {len(gone)} gone"
     if result["untested"] is not None:
         label = "New gap" if diff["new_untested"] else "Still untested"
-        yield f"{label} (date and username)  {visible(result['untested'])}"
+        yield f"{label}  {visible(result['untested'])}"
     for doubt in result["unsettled"]:
         label = "New doubt" if doubt in diff["new_unsettled"] else "Still unresolved"
         yield f"{label}  {visible(doubt)}"
