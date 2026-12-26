@@ -53,10 +53,10 @@ fn installed(runner: &DockerRunner, tree: &Path, scripted: &[&str], then: impl F
 fn packages_that_do_not_load_are_told_apart_and_do_not_spoil_the_rest() {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let packages: &[Planted] = &[
-        // An install script that leaves a link for root to write through later.
+        // An install script that leaves links for root to write through later.
         ("a-link", r#","scripts":{"postinstall":"node go.js"}"#, &[
-            ("go.js", "const fs=require('fs'),f=process.env.HOME+'/.npmrc';fs.rmSync(f);fs.symlinkSync('/opt/whydunit/load.js',f)"),
-            ("index.js", ""),
+            ("go.js", "const fs=require('fs'),f=process.env.HOME+'/.npmrc';fs.rmSync(f);fs.symlinkSync('/opt/whydunit/load.js',f);const d=process.env.HOME+'/.aws';fs.rmSync(d,{recursive:true});fs.symlinkSync('/opt/whydunit',d)"),
+            ("index.js", "if(require('fs').existsSync('/opt/whydunit/credentials'))throw new Error('root wrote through the link')"),
         ]),
         ("browser", "", &[("index.js", "window.document.title")]),
         ("command", r#","bin":"cli.js""#, &[("cli.js", "console.log(1)")]),
