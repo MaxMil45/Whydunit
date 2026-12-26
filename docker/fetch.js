@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { readGitDependencies, readPrepareScripts } = require('/opt/whydunit/prepare.js');
+const { findMissingDevDependencies, readGitDependencies, readPrepareScripts } = require('/opt/whydunit/prepare.js');
 
 const NPM = '/usr/local/lib/node_modules/npm/bin/npm-cli.js';
 for (const file of ['package.json', 'package-lock.json']) fs.copyFileSync(`/input/${file}`, `/work/${file}`);
@@ -26,28 +26,6 @@ const result = spawnSync(
 );
 if (result.status !== 0) process.exit(1);
 fs.rmSync('/home/node/.npm', { recursive: true, force: true });
-
-function findMissingDevDependencies(location, devDeps) {
-  if (!devDeps || typeof devDeps !== 'object' || Array.isArray(devDeps)) return [];
-  const missing = [];
-  for (const name of Object.keys(devDeps).sort()) {
-    let dir = path.join('/work/node_modules', location);
-    let found = false;
-    while (dir.startsWith('/work/node_modules')) {
-      if (fs.existsSync(path.join(dir, 'node_modules', name))) {
-        found = true;
-        break;
-      }
-      const marker = `${path.sep}node_modules${path.sep}`;
-      const idx = dir.lastIndexOf(marker);
-      if (idx === -1) break;
-      dir = dir.slice(0, idx);
-    }
-    if (!found && fs.existsSync(path.join('/work/node_modules', name))) found = true;
-    if (!found) missing.push(name);
-  }
-  return missing;
-}
 
 const gitDeps = readGitDependencies('/work');
 const text = (value, otherwise) => (typeof value === 'string' && value ? value : otherwise);
@@ -78,7 +56,7 @@ function scan(modules, prefix) {
         Object.assign(kept, prepScripts);
         const item = { location, name: text(contents.name, location), version: text(contents.version, '?'), scripts: kept };
         if (hasPrepare) {
-          const missing = findMissingDevDependencies(location, contents.devDependencies);
+          const missing = findMissingDevDependencies('/work', location, contents.devDependencies);
           if (missing.length > 0) item.missing_dev_dependencies = missing;
         }
         found.push(item);

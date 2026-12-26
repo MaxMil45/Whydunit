@@ -53,16 +53,24 @@ Six offline scenarios (`65` to `70`) were run on unchanged `main` (`d9194fb`) an
 - Otherwise, `docker/run.js` runs each enabled git dependency's `preprepare`, `prepare` and
   `postprepare` scripts inside the sealed network, in `/work/node_modules/<location>` with
   `npm_command=install`, before running `npm rebuild`.
-- If an optional git dependency's prepare script exits non-zero, the package is skipped for the
-  later `npm rebuild` step and the run keeps going, matching real npm. A non-optional failure exits
+- If a git dependency with a `prepare` script has `devDependencies` that are not installed, a
+  failing `preprepare`, `prepare` or `postprepare` script is not fatal (required or optional):
+  Whydunit prints one line to stderr, skips its remaining prepare events, and continues to
+  `npm rebuild` so its own install scripts still run. Anything `prepare` did before failing is
+  still traced and reported.
+- If nothing is missing, an optional git dependency's failing prepare script drops the package for
+  the later `npm rebuild` step and the run keeps going, matching real npm. A required failure exits
   non-zero with its output.
-- If a git dependency with a prepare script lists `devDependencies` that are not present in
-  `node_modules`, Whydunit warns on stderr instead of failing silently.
+- Whenever a git dependency with a prepare script is missing `devDependencies` (even if `prepare`
+  succeeds), Whydunit warns on stderr and records the package in `untested`, marking the
+  investigation incomplete so `--fail-on-findings` exits 1 until accepted in a baseline.
 
 ## Limits
 
-- **A git dependency's own `devDependencies` are not fetched offline.** If its `prepare` script
-  needs one (such as a compiler), Whydunit prints a warning and the script may fail.
+- **A git dependency's own `devDependencies` are not fetched offline.** If any are missing, a
+  failing `prepare` script does not stop the check and its own install scripts still run, but the
+  result is marked incomplete in `untested` because those tools and their install scripts were not
+  installed or checked.
 - `prepare` runs in `/work/node_modules/<location>` (so tracing attributes it to the package) once
   instead of npm's two temp-clone runs.
 - Scripts that depend on `npm_package_resolved` matching the git URL, or on running inside

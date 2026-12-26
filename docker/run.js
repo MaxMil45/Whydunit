@@ -38,6 +38,12 @@ async function main() {
         code = typeof err?.code === 'number' && err.code > 0 ? err.code : 1;
       }
       if (code !== 0) {
+        if (item.missingDevDeps) {
+          // Real npm installs a git dependency's devDependencies before prepare.
+          // We do not, so a failing prepare is not fatal and its install scripts still run.
+          console.error(`Skipping remaining prepare scripts for ${item.location} (${event} exited ${code}): devDependencies are not installed.`);
+          break;
+        }
         if (item.optional) {
           // Real npm drops an optional git dependency whose prepare script fails
           // and does not run its later install scripts.

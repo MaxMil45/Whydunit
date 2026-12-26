@@ -22,7 +22,7 @@ use whydunit::{
     replay::{conclude_replayed, record, refusal},
     runs,
     secrets::Secrets,
-    verdict::Verdict,
+    verdict::{INSTALL_OUTPUT_LABEL, Verdict},
 };
 
 const USAGE: &str = "\
@@ -321,10 +321,53 @@ fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
     if unfinished && let Some(hosts) = wanted.as_ref() {
         run.retry = Some(retry_command(options, hosts));
     }
+    if let Some(note) = missing_dev_deps_note(&run.packages) {
+        append_untested(&mut run.conclusions.untested, &note);
+    }
     if let Some(log) = options.log {
         write_runs(Path::new(log), &recorder.into_runs())?;
     }
     outcome
+}
+
+fn missing_dev_deps_note(packages: &[Package]) -> Option<String> {
+    let names: BTreeSet<String> = packages
+        .iter()
+        .filter(|p| !p.missing_dev_dependencies.is_empty())
+        .map(|p| printable(&p.location))
+        .collect();
+    let list: Vec<_> = names.into_iter().collect();
+    match list.as_slice() {
+        [] => None,
+        [one] => Some(format!(
+            "{one}: its prepare script needs development tools that Whydunit does not install, so it was not fully checked."
+        )),
+        many => Some(format!(
+            "{}: their prepare scripts need development tools that Whydunit does not install, so they were not fully checked.",
+            many.join(", ")
+        )),
+    }
+}
+
+fn join_sentences(first: &str, second: &str) -> String {
+    let first = first.trim_end();
+    if first.is_empty() {
+        return second.to_owned();
+    }
+    let sep = if first.ends_with('.') { "" } else { "." };
+    format!("{first}{sep} {second}")
+}
+
+fn append_untested(untested: &mut Option<String>, note: &str) {
+    match untested {
+        None => *untested = Some(note.to_owned()),
+        Some(existing) => {
+            *existing = match existing.split_once(INSTALL_OUTPUT_LABEL) {
+                Some((head, tail)) => format!("{} {INSTALL_OUTPUT_LABEL}{tail}", join_sentences(head, note)),
+                None => join_sentences(existing, note),
+            };
+        }
+    }
 }
 
 /// The same command again, with the hosts it needs. What the user typed is kept as it was.
@@ -581,5 +624,106 @@ mod tests {
         for args in [&["a", "b"][..], &["--json"], &["--json", "--log", "x"], &["--allow-downloads-from", ","], &["--nope"]] {
             assert_eq!(NpmOptions::parse(args), None, "{args:?}");
         }
+    }
+
+    fn pkg_with_missing(location: &str, missing: &[&str]) -> Package {
+        Package {
+            location: location.into(),
+            name: location.into(),
+            version: "1.0.0".into(),
+            scripts: None,
+            missing_dev_dependencies: missing.iter().map(|s| (*s).to_owned()).collect(),
+            chain: None,
+        }
+    }
+
+    #[test]
+    fn missing_dev_deps_untested_note_covers_counts_order_and_escaping() {
+        assert_eq!(missing_dev_deps_note(&[]), None);
+        assert_eq!(missing_dev_deps_note(&[pkg_with_missing("plain", &[])]), None);
+
+        let one = missing_dev_deps_note(&[pkg_with_missing("git-tool", &["tsc"])]).unwrap();
+        assert_eq!(
+            one,
+            "git-tool: its prepare script needs development tools that Whydunit does not install, so it was not fully checked."
+        );
+
+        let several = missing_dev_deps_note(&[
+            pkg_with_missing("z-pkg", &["husky"]),
+            pkg_with_missing("plain", &[]),
+            pkg_with_missing("a-pkg", &["tsc"]),
+        ])
+        .unwrap();
+        assert_eq!(
+            several,
+            "a-pkg, z-pkg: their prepare scripts need development tools that Whydunit does not install, so they were not fully checked."
+        );
+
+        let hostile = missing_dev_deps_note(&[pkg_with_missing("bad\x1b[31m\n\u{202e}", &["tsc"])]).unwrap();
+        assert!(!hostile.contains(['\x1b', '\n', '\u{202e}']), "{hostile}");
+        assert!(hostile.contains(r"bad\u{1b}[31m\n\u{202e}"), "{hostile}");
+    }
+
+    #[test]
+    fn missing_dev_deps_note_keeps_existing_reason_before_install_output() {
+        let note = missing_dev_deps_note(&[pkg_with_missing("git-tool", &["tsc"])]).unwrap();
+
+        let mut none = None;
+        append_untested(&mut none, &note);
+        assert_eq!(none.as_deref(), Some(note.as_str()));
+
+        let mut plain = Some("with a clock five years ahead, this project fails".to_owned());
+        append_untested(&mut plain, &note);
+        assert_eq!(
+            plain.as_deref(),
+            Some(format!("with a clock five years ahead, this project fails. {note}").as_str())
+        );
+
+        let mut with_output = Some(format!(
+            "with a clock five years ahead, this project fails. {INSTALL_OUTPUT_LABEL}error 1"
+        ));
+        append_untested(&mut with_output, &note);
+        assert_eq!(
+            with_output.as_deref(),
+            Some(format!("with a clock five years ahead, this project fails. {note} {INSTALL_OUTPUT_LABEL}error 1").as_str())
+        );
+
+        let mut changed_output = Some(format!(
+            "with a clock five years ahead, this project fails. {INSTALL_OUTPUT_LABEL}error 2"
+        ));
+        append_untested(&mut changed_output, &note);
+
+        let baseline_from = |untested: Option<String>| -> Baseline {
+            serde_json::from_value(serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "error": null,
+                "downloads": [],
+                "packages": [{"location": "git-tool", "name": "git-tool", "version": "1.0.0"}],
+                "findings": [],
+                "influence": {},
+                "by_cause": {},
+                "untested": untested,
+                "depends_on": {}
+            }))
+            .unwrap()
+        };
+        let clean_base = baseline_from(None);
+        let with_note = Conclusions { untested: with_output.clone(), ..Default::default() };
+        assert!(clean_base.compare(&[], &with_note).new_untested);
+        assert!(clean_base.compare(&[], &with_note).fails());
+
+        let same_base = baseline_from(with_output);
+        let with_other_output = Conclusions { untested: changed_output, ..Default::default() };
+        assert!(!same_base.compare(&[], &with_other_output).new_untested);
+        assert!(!same_base.compare(&[], &with_other_output).fails());
+
+        let other_note = missing_dev_deps_note(&[pkg_with_missing("other-tool", &["tsc"])]).unwrap();
+        let mut with_other_pkg = Some(format!(
+            "with a clock five years ahead, this project fails. {INSTALL_OUTPUT_LABEL}error 1"
+        ));
+        append_untested(&mut with_other_pkg, &other_note);
+        let with_other_pkg = Conclusions { untested: with_other_pkg, ..Default::default() };
+        assert!(same_base.compare(&[], &with_other_pkg).new_untested);
+        assert!(same_base.compare(&[], &with_other_pkg).fails());
     }
 }

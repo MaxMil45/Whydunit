@@ -55,6 +55,35 @@ function readPrepareScripts(manifest) {
   return Object.fromEntries(wanted.map((name) => [name, scripts[name]]));
 }
 
+// Returns sorted devDependency names that are not present in node_modules above or inside `location`.
+function findMissingDevDependencies(workDir, location, devDeps) {
+  if (!devDeps || typeof devDeps !== 'object' || Array.isArray(devDeps)) return [];
+  const rootModules = path.join(workDir, 'node_modules');
+  const hasPackage = (modulesDir, name) => {
+    if (!name || typeof name !== 'string') return false;
+    const candidate = path.resolve(modulesDir, name);
+    return candidate.startsWith(`${modulesDir}${path.sep}`) && fs.existsSync(candidate);
+  };
+  const missing = [];
+  for (const name of Object.keys(devDeps).sort()) {
+    let dir = path.join(rootModules, location);
+    let found = false;
+    while (dir === rootModules || dir.startsWith(`${rootModules}${path.sep}`)) {
+      if (hasPackage(path.join(dir, 'node_modules'), name)) {
+        found = true;
+        break;
+      }
+      const marker = `${path.sep}node_modules${path.sep}`;
+      const idx = dir.lastIndexOf(marker);
+      if (idx === -1) break;
+      dir = dir.slice(0, idx);
+    }
+    if (!found && hasPackage(rootModules, name)) found = true;
+    if (!found) missing.push(name);
+  }
+  return missing;
+}
+
 // Lists git dependencies in node_modules that have preprepare, prepare or postprepare scripts.
 function findGitPreparePackages(workDir, allowed) {
   const gitDeps = readGitDependencies(workDir);
@@ -67,9 +96,21 @@ function findGitPreparePackages(workDir, allowed) {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, '')) ?? {};
     const scripts = readPrepareScripts(manifest);
     if (Object.keys(scripts).length === 0) continue;
-    found.push({ location, optional: gitDeps.get(location).optional });
+    const missing = findMissingDevDependencies(workDir, location, manifest.devDependencies);
+    found.push({
+      location,
+      optional: gitDeps.get(location).optional,
+      missingDevDeps: missing.length > 0,
+    });
   }
   return found;
 }
 
-module.exports = { PREPARE_SCRIPTS, isGitResolved, readGitDependencies, readPrepareScripts, findGitPreparePackages };
+module.exports = {
+  PREPARE_SCRIPTS,
+  isGitResolved,
+  readGitDependencies,
+  readPrepareScripts,
+  findMissingDevDependencies,
+  findGitPreparePackages,
+};

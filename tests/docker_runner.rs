@@ -533,7 +533,17 @@ const out = spawnSync('node', ['/opt/whydunit/fetch.js'], {
   env: { HOME: '/home/node', PATH: process.env.PATH },
 });
 const markers = fs.readdirSync('/tmp').filter((n) => n.startsWith('ran-'));
-console.log(JSON.stringify({ status: out.status, stderr: out.stderr, markers, packages: out.status === 0 ? JSON.parse(out.stdout) : null }));
+const { findMissingDevDependencies } = require('/opt/whydunit/prepare.js');
+fs.mkdirSync('/work/node_modules/@a/b', { recursive: true });
+const devEdge = {
+  nullVal: findMissingDevDependencies('/work', 'git-dev', null),
+  arrayVal: findMissingDevDependencies('/work', 'git-dev', ['x']),
+  stringVal: findMissingDevDependencies('/work', 'git-dev', 'x'),
+  emptyVal: findMissingDevDependencies('/work', 'git-dev', {}),
+  scopedMixed: findMissingDevDependencies('/work', 'git-dev', { '@a/b': '1.0.0', '@a/missing': '1.0.0' }),
+  traversal: findMissingDevDependencies('/work', 'git-dev', { '..': '1.0.0' }),
+};
+console.log(JSON.stringify({ status: out.status, stderr: out.stderr, markers, devEdge, packages: out.status === 0 ? JSON.parse(out.stdout) : null }));
 "#;
     let out = Command::new("docker")
         .args(["run", "--rm", "--network", "none", whydunit::image::tag(), "node", "-e", script])
@@ -551,6 +561,14 @@ console.log(JSON.stringify({ status: out.status, stderr: out.stderr, markers, pa
     assert_eq!(dev["missing_dev_dependencies"], serde_json::json!(["missing-build-tool"]), "{got}");
     let spy = pkgs.iter().find(|p| p["location"] == "git-spy").unwrap();
     assert!(spy["scripts"]["prepare"].is_string() && spy["scripts"]["preprepare"].is_string() && spy["scripts"]["postprepare"].is_string(), "{got}");
+    assert_eq!(got["devEdge"], serde_json::json!({
+        "nullVal": [],
+        "arrayVal": [],
+        "stringVal": [],
+        "emptyVal": [],
+        "scopedMixed": ["@a/missing"],
+        "traversal": [".."],
+    }), "{got}");
 }
 
 #[test]
