@@ -1,0 +1,19 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "raw.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "dialer"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "raw.test": "TokenFound"
+  }
+}

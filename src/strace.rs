@@ -7,11 +7,13 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
 };
 
-/// Ports the fake internet records. Port 0 is only used to look up routes.
+/// Ports that always have a server. Port 0 is only used to look up routes.
 const RECORDED_PORTS: [u16; 4] = [0, 53, 80, 443];
+/// The fake internet gives names addresses from here to the end of 127.0.0.0/8.
+const FIRST_NAMED: Ipv4Addr = Ipv4Addr::new(127, 1, 0, 0);
 /// Shared by all packages for scratch files.
 const SHARED_CACHE: &str = "/work/node_modules/.cache";
 
@@ -20,6 +22,8 @@ pub struct Trace {
     pub behaviours: BTreeSet<Behaviour>,
     /// Something was sent to a local port that the fake internet does not record.
     pub uncaptured: bool,
+    /// The same for the address of a name, where the fake internet may record every port.
+    pub other_port: bool,
     /// Why the trace cannot be relied on, if it cannot.
     pub problem: Option<&'static str>,
 }
@@ -282,7 +286,10 @@ impl Reader<'_> {
             self.trace.behaviours.insert(Behaviour::Connect(address.to_string()));
         } else if !RECORDED_PORTS.contains(&address.port()) {
             // Loopback is the fake internet, which records real host names itself.
-            self.trace.uncaptured = true;
+            match address.ip() {
+                IpAddr::V4(ip) if ip >= FIRST_NAMED => self.trace.other_port = true,
+                _ => self.trace.uncaptured = true,
+            }
         }
         Some(())
     }
@@ -646,10 +653,21 @@ mod tests {
 
     #[test]
     fn local_ports_the_fake_internet_does_not_record_are_noticed() {
-        let to = |port| format!(r#"connect(18<socket:[1]>, {{sa_family=AF_INET, sin_port=htons({port}), sin_addr=inet_addr("127.0.0.1")}}, 16) = -1 ECONNREFUSED (Connection refused)"#);
-        assert!(trace(&[(7, &to(8443))]).uncaptured);
+        let to = |ip, port| format!(r#"connect(18<socket:[1]>, {{sa_family=AF_INET, sin_port=htons({port}), sin_addr=inet_addr("{ip}")}}, 16) = -1 ECONNREFUSED (Connection refused)"#);
+        for (ip, port, expected) in [
+            ("127.0.0.1", 8443, (true, false)),
+            ("127.0.255.255", 8443, (true, false)),
+            ("127.1.0.0", 8443, (false, true)),
+            ("127.255.0.9", 8443, (false, true)),
+        ] {
+            let found = trace(&[(7, &to(ip, port))]);
+            assert_eq!((found.uncaptured, found.other_port), expected, "{ip}:{port}");
+        }
+        let mapped = r#"connect(18<socket:[1]>, {sa_family=AF_INET6, sin6_port=htons(8000), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "::ffff:127.1.0.0", &sin6_addr), sin6_scope_id=0}, 28) = 0"#;
+        assert!(trace(&[(7, mapped)]).other_port);
         for port in [0, 53, 80, 443] {
-            assert!(!trace(&[(7, &to(port))]).uncaptured, "{port}");
+            let found = trace(&[(7, &to("127.0.0.1", port)), (8, &to("127.1.0.0", port))]);
+            assert!(!found.uncaptured && !found.other_port, "{port}");
         }
     }
 

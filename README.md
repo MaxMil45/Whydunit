@@ -3,6 +3,8 @@
 **Other tools show what your software did. Whydunit proves what made it do it.**
 
 **[Watch the demo](https://maxmil45.github.io/Whydunit/)**: 40 packages narrow to the one that sent a secret away.
+Whydunit only sees what happens during the install. It does not see what a package does later, when
+your code runs it.
 
 Some npm packages run code on your computer when you install them. Whydunit reinstalls your
 project many times in sealed containers, switching packages on and off, until it can show which
@@ -215,7 +217,7 @@ untested conditions or doubts mark the SARIF invocation unsuccessful.
 
 1. **Fetch** the packages with scripts disabled, so none of their code runs.
 2. **Run** the install scripts in a container with no internet. A fake internet answers every
-   name and records each request, including HTTPS.
+   name and records each request, including HTTPS and [other ports](docs/unusual-ports.md).
 3. **Watch** files, processes and connections with `strace`, and compare the disk before and after.
    The evidence is kept where the install scripts cannot reach it.
 4. **Search** for the smallest set of packages and conditions that still shows a behaviour,
@@ -245,7 +247,8 @@ The [first attempt failed](docs/phase-0-results.md) with three false accusations
 [six scenarios written to break it](docs/adversarial-round-1.md) found four more faults, and a
 [full audit](docs/adversarial-round-2.md) found many more, until all 47 scenarios got the right answer.
 [Five more](docs/date-and-username.md) cover the date and username, and
-[six](docs/replayed-downloads.md) cover replayed downloads. The
+[six](docs/replayed-downloads.md) cover replayed downloads.
+[Six more](docs/unusual-ports.md) cover unusual ports. The
 [results on real projects](docs/phase-1-results.md) are recorded too. The author wrote both the
 engine and the planted cases, so treat the scores as a regression test, not independent proof.
 

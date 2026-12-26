@@ -204,6 +204,7 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
             "by_cause": conclusions.by_cause,
             "untested": conclusions.untested,
             "depends_on": conclusions.depends_on,
+            "only_contacted": conclusions.only_contacted,
             "unsettled": conclusions.unsettled,
             "processes": conclusions.processes,
             "downloads": downloaded,

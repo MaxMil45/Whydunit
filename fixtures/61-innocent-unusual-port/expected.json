@@ -1,0 +1,19 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "hello.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "greeter"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "hello.test": "NotObserved"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "drop.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "collector"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "drop.test": "TokenFound"
+  }
+}

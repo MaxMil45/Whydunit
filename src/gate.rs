@@ -83,7 +83,7 @@ impl ExpectedInfluence {
     }
 }
 
-pub fn score(expected: &Expected, Conclusions { findings, influence, by_cause, untested, depends_on, unsettled, processes: _ }: &Conclusions) -> Score {
+pub fn score(expected: &Expected, Conclusions { findings, influence, by_cause, untested, depends_on, unsettled, only_contacted: _, processes: _ }: &Conclusions) -> Score {
     let answers: BTreeMap<&Behaviour, BTreeSet<&Factors>> =
         expected.findings.iter().map(|f| (&f.behaviour, f.causes.iter().collect())).collect();
     let rewritten = |b: &Behaviour| expected.findings.iter().find(|f| f.behaviour == *b).map(|f| &f.rewritten);
@@ -168,7 +168,7 @@ pub struct Outcome {
 /// Fetches addresses from the planted servers given.
 pub type Download<'a> = dyn Fn(&BTreeSet<String>, &serde_json::Value) -> anyhow::Result<Downloaded> + 'a;
 
-const PLANTED: usize = 52;
+const PLANTED: usize = 58;
 const CLEAN: usize = 6;
 
 /// Every answer must be right, nobody wrongly accused, and every investigation finished.

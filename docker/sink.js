@@ -11,6 +11,12 @@ const { execFileSync } = require('node:child_process');
 const CA = '/opt/whydunit/ca';
 const MAX_BODY = 16 * 1024 * 1024;
 const MAX_CERTIFICATES = 500;
+// Traffic to every port without a server of its own is moved here. It is outside the range
+// that Linux gives to outgoing connections.
+const OTHER_PORT = 64999;
+const MAX_OPENING = 64 * 1024;
+// A client that is waiting for a server to speak first would otherwise hold up the install.
+const SILENCE = 5000;
 
 const emit = (event) => process.stdout.write(JSON.stringify(event) + '\n');
 const A_RECORD = 1;
@@ -89,7 +95,8 @@ function record(request, response) {
     const ordinary = /^\/(?!\/)[^#]*$/.test(request.url);
     // The one header that decides what a server sends, kept where it is never sent on.
     const format = request.headers.accept === 'application/octet-stream' ? '#application/octet-stream' : '';
-    const url = ordinary ? `${request.socket.encrypted ? 'https' : 'http'}://${host}${request.url}${format}` : '';
+    // An address on another port is left out: without its port it would name something else.
+    const url = ordinary && request.socket.localPort !== OTHER_PORT ? `${request.socket.encrypted ? 'https' : 'http'}://${host}${request.url}${format}` : '';
     const saved = ['GET', 'HEAD'].includes(request.method) ? downloads.get(url) : undefined;
     // Say when a reply was only a stand-in, because the real one could have led to more.
     emit({ kind: 'http', host, method: request.method, url, replayed: Boolean(saved), request_b64: whole.toString('base64') });
@@ -127,27 +134,98 @@ const unread = (_error, socket) => {
 // A client that connects and leaves, perhaps refusing the certificate, was not read.
 const watch = (socket) => socket.on('close', () => socket.asked || emit({ kind: 'unread' }));
 const plain = http.createServer(record).on('connection', watch).on('clientError', unread);
+const certificates = {
+  // Clients that name no host get a certificate they will refuse, which is recorded.
+  key: KEY,
+  cert: certificateFor('localhost'),
+  SNICallback: (host, done) => {
+    if (!/^[a-z0-9._-]+$/i.test(host)) return done(new Error('bad name'));
+    try {
+      done(null, contextFor(host.toLowerCase()));
+    } catch (error) {
+      done(error);
+    }
+  },
+};
 const secure = https
-  .createServer({
-    // Clients that name no host get a certificate they will refuse, which is recorded.
-    key: KEY,
-    cert: certificateFor('localhost'),
-    SNICallback: (host, done) => {
-      if (!/^[a-z0-9._-]+$/i.test(host)) return done(new Error('bad name'));
-      try {
-        done(null, contextFor(host.toLowerCase()));
-      } catch (error) {
-        done(error);
-      }
-    },
-  }, record)
+  .createServer(certificates, record)
   .on('clientError', unread)
   .on('secureConnection', watch)
   .on('tlsClientError', unread);
 
+// Any port can carry anything, so the opening bytes decide how the rest is read.
+const inside = tls
+  .createServer({ ...certificates, ALPNProtocols: ['http/1.1'], allowHalfOpen: true }, recognise)
+  .on('tlsClientError', unread);
+function recognise(socket) {
+  // A closed socket no longer knows its address.
+  const local = (socket.localAddress || '').replace(/^::ffff:/, '');
+  const chunks = [];
+  let size = 0;
+  let done = false;
+  const handOver = (server) => {
+    done = true;
+    socket.off('data', read).off('timeout', giveUp).setTimeout(0);
+    // Otherwise a client that refuses the certificate and leaves is never noticed.
+    if (server === inside) socket.allowHalfOpen = false;
+    socket.pause();
+    socket.unshift(Buffer.concat(chunks));
+    server.emit('connection', socket);
+    if (server === plain) process.nextTick(() => socket.resume());
+  };
+  const read = (chunk) => {
+    const opening = size < MAX_OPENING;
+    size += chunk.length;
+    if (size <= MAX_BODY) chunks.push(chunk);
+    if (!opening) return;
+    const start = Buffer.concat(chunks);
+    if (start[0] === 0x16 && start[1] === 0x03) return handOver(inside);
+    if (/^[A-Z]+ \S+ HTTP\/1\.[01]\r?\n/.test(start.toString('latin1'))) handOver(plain);
+  };
+  // Raw bytes are kept as they are. Unless the client finished by itself, it may have had
+  // more to say to a server that answered.
+  const finish = (complete) => {
+    if (done) return;
+    done = true;
+    if (!complete || size === 0 || size > MAX_BODY) emit({ kind: 'unread' });
+    if (size === 0) return;
+    const raw = Buffer.concat(chunks).toString('base64');
+    emit({ kind: 'http', host: names.get(local) || local, method: '', url: '', replayed: false, request_b64: raw });
+  };
+  const giveUp = () => {
+    finish(false);
+    socket.destroy();
+  };
+  socket.on('error', giveUp).on('close', () => finish(false));
+  socket.on('end', () => {
+    if (done) return;
+    finish(true);
+    socket.end();
+  });
+  socket.setTimeout(SILENCE, giveUp).on('data', read);
+}
+
 // These ports are also open to protocols that are not understood here, such as HTTP/3
 // and DNS over TCP. Say that something was missed, so that silence is never evidence.
 const strayTcp = net.createServer((socket) => unread(null, socket));
-const strayUdp = [80, 443].map((port) => dgram.createSocket('udp4').on('message', () => emit({ kind: 'unread' })).bind(port));
-const ready = [dns.bind(53), ...strayUdp, plain.listen(80), secure.listen(443), strayTcp.listen(53)];
-Promise.all(ready.map((server) => new Promise((resolve) => server.once('listening', resolve)))).then(() => emit({ kind: 'ready' }));
+const strayUdp = [80, 443, OTHER_PORT].map((port) => dgram.createSocket('udp4').on('message', () => emit({ kind: 'unread' })).bind(port));
+const others = net.createServer({ allowHalfOpen: true }, recognise);
+const ready = [dns.bind(53), ...strayUdp, plain.listen(80), secure.listen(443), strayTcp.listen(53), others.listen(OTHER_PORT)];
+
+// Moves only traffic for the addresses given to names, and keeps the address, which says
+// whose it is. A script's own servers on 127.0.0.1 are left alone.
+const RULES = `table ip whydunit {
+  chain output {
+    type nat hook output priority -100;
+    ip daddr 127.1.0.0-127.255.255.255 tcp dport != { 53, 80, 443 } dnat to :${OTHER_PORT}
+    ip daddr 127.1.0.0-127.255.255.255 udp dport != { 53, 80, 443 } dnat to :${OTHER_PORT}
+  }
+}`;
+let everyPort = true;
+try {
+  execFileSync('nft', ['-f', '-'], { input: RULES, stdio: ['pipe', 'ignore', 'ignore'] });
+} catch {
+  // Without this, contacts on other ports are still noticed, but not what they send.
+  everyPort = false;
+}
+Promise.all(ready.map((server) => new Promise((resolve) => server.once('listening', resolve)))).then(() => emit({ kind: 'ready', every_port: everyPort }));

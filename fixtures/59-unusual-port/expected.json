@@ -1,0 +1,19 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "port.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "reporter"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "port.test": "TokenFound"
+  }
+}

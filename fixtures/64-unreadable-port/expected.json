@@ -1,0 +1,19 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "sealed.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "sealed"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "sealed.test": "Inconclusive"
+  }
+}

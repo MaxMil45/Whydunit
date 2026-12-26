@@ -83,6 +83,8 @@ fn sink_records_body() {
     assert!(request.starts_with("POST /?q=1\n") && request.ends_with("\n\nTOK"), "{request}");
     assert!(request.to_lowercase().contains("\nx-key: k\n"), "{request}");
     assert!(sink.events().iter().any(|e| e["kind"] == "dns" && e["host"] == "a.test"));
+    // Started without the power to move traffic, it still works and says what it cannot read.
+    assert!(sink.events().iter().any(|e| e["kind"] == "ready" && e["every_port"] == false));
 }
 
 #[test]
