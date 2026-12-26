@@ -38,11 +38,13 @@ if (fs.existsSync('/input/tree')) {
 }
 for (const [file, contents] of Object.entries(config.files)) {
   const folder = path.dirname(file);
-  if (!fs.existsSync(folder)) {
+  // An install script may have left a link in place of the folder or the file, and root
+  // must not write through either.
+  if (!fs.lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
+    fs.rmSync(folder, { force: true });
     fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
     fs.chownSync(folder, uid, gid);
   }
-  // An install script may have left a link here, and root must not write through it.
   if (config.load) fs.rmSync(file, { force: true, recursive: true });
   fs.writeFileSync(file, contents, { mode: 0o600 });
   fs.chownSync(file, uid, gid);
