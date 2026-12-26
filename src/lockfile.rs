@@ -56,6 +56,26 @@ pub fn is_git_resolved(value: &str) -> bool {
     })
 }
 
+/// Dependencies that live on this computer (workspaces, linked folders and `file:` packages), by name.
+pub fn local_packages(contents: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let Ok(lock) = serde_json::from_str::<Value>(contents.trim_start_matches('\u{feff}')) else { return found };
+    let is_file = |value: &Value| value.as_str().is_some_and(|value| value.starts_with("file:"));
+    // Version 2 lockfiles have both lists. Version 3 has only `packages`, version 1 only `dependencies`.
+    if let Some(entries) = lock["packages"].as_object() {
+        for (path, entry) in entries {
+            if let Some((_, name)) = path.rsplit_once("node_modules/")
+                && (entry["link"] == Value::Bool(true) || is_file(&entry["resolved"]))
+            {
+                found.insert(name.to_owned());
+            }
+        }
+    } else if let Some(entries) = lock["dependencies"].as_object() {
+        found.extend(entries.iter().filter(|(_, entry)| is_file(&entry["version"])).map(|(name, _)| name.clone()));
+    }
+    found
+}
+
 /// Install paths below `node_modules` for git dependencies in the lockfile.
 pub fn git_locations(contents: &str) -> BTreeSet<String> {
     let mut found = BTreeSet::new();

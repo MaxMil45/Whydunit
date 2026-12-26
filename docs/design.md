@@ -1,6 +1,6 @@
 # Whydunit: product design
 
-**Pitch:** Other tools show what your software did. Whydunit proves what made it do it.
+**Pitch:** Other tools show what your software did. Whydunit tests which package made it do it.
 
 "Whydunit" is a working name. It was unregistered on crates.io and npm on 2026-12-23. Trademarks and domains are unchecked.
 
