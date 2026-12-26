@@ -223,7 +223,7 @@ const RULES = `table ip whydunit {
 }`;
 let everyPort = true;
 try {
-  execFileSync('nft', ['-f', '-'], { input: RULES, stdio: ['pipe', 'ignore', 'inherit'] });
+  execFileSync('nft', ['-f', '-'], { input: RULES, stdio: ['pipe', 'ignore', 'ignore'] });
 } catch {
   // Without this, contacts on other ports are still noticed, but not what they send.
   everyPort = false;
