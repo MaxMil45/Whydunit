@@ -39,6 +39,14 @@ fn mistakes_with_the_folder_show_before_docker_is_needed() {
     refused(file.to_str().unwrap(), "is not a folder");
     assert!(whydunit(&["npm", folder]).1.contains("Docker is not installed"));
     let lock = dir.path().join("package-lock.json");
+    for (contents, named) in [
+        (r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/@me/ui":{"resolved":"packages/ui","link":true},"packages/ui":{}}}"#, "@me/ui. "),
+        (r#"{"lockfileVersion":2,"packages":{"node_modules/a":{"resolved":"file:a.tgz"},"node_modules/a/node_modules/b":{"resolved":"file:b.tgz"}}}"#, "a and 1 more. "),
+        (r#"{"lockfileVersion":1,"dependencies":{"old":{"version":"file:../old"}}}"#, "old. "),
+    ] {
+        std::fs::write(&lock, contents).unwrap();
+        refused(folder, &format!("on this computer: {named}Whydunit does not support workspaces"));
+    }
     std::fs::remove_file(&lock).unwrap();
     refused(folder, "has no package-lock.json. Run `npm install --package-lock-only` there first.");
     std::fs::create_dir(&lock).unwrap();

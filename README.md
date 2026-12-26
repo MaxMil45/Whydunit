@@ -1,6 +1,6 @@
 # Whydunit
 
-**Other tools show what your software did. Whydunit proves what made it do it.**
+**Other tools show what your software did. Whydunit tests which package made it do it.**
 
 **[Watch the demo](https://maxmil45.github.io/Whydunit/)**: 40 packages narrow to the one that sent a secret away.
 Whydunit watches the install. With `--check-imports` it also watches what each direct dependency does
@@ -273,7 +273,8 @@ It names who did it, and does not cut false alarms. Eleven installs failed witho
 - "Only together" can mean that one package reacts to another, not that both are at fault. Check what
   each one does.
 - Containers are not a safe place for live malware. Do not use it for that.
-- Private registries, workspaces and local `file:` packages are not supported.
+- Private registries, workspaces and local `file:` packages are not supported. Whydunit stops at once when
+  the lockfile has a workspace or a `file:` package.
 - Large installs are slow. Cypress took about 41 minutes.
 
 ## What came before

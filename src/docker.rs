@@ -163,7 +163,17 @@ pub fn check_project(folder: &Path) -> anyhow::Result<String> {
     let [package, lock] = PROJECT_FILES;
     read(package, "Choose the folder of an npm project.")?;
     let lock = read(lock, "Run `npm install --package-lock-only` there first.")?;
-    Ok(String::from_utf8(lock).unwrap_or_default())
+    let lock = String::from_utf8(lock).unwrap_or_default();
+    let local = crate::lockfile::local_packages(&lock);
+    if let Some(first) = local.first() {
+        let more = if local.len() > 1 { format!(" and {} more", local.len() - 1) } else { String::new() };
+        bail!(
+            "{} uses packages from folders or files on this computer: {first}{more}. \
+             Whydunit does not support workspaces or `file:` packages yet, so nothing was tested.",
+            folder.display()
+        );
+    }
+    Ok(lock)
 }
 
 /// Differences on disk between the start and end of a run, however they were made.
