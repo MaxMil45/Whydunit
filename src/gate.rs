@@ -168,7 +168,7 @@ pub struct Outcome {
 /// Fetches addresses from the planted servers given.
 pub type Download<'a> = dyn Fn(&BTreeSet<String>, &serde_json::Value) -> anyhow::Result<Downloaded> + 'a;
 
-const PLANTED: usize = 55;
+const PLANTED: usize = 58;
 const CLEAN: usize = 6;
 
 /// Every answer must be right, nobody wrongly accused, and every investigation finished.
