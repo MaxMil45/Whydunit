@@ -121,7 +121,7 @@ fn awkward_file_calls_are_attributed_to_real_paths() {
     ] {
         assert!(result.behaviours.contains(&expected), "missing {expected:?} in {:#?}", result.behaviours);
     }
-    assert!(result.uncaptured, "the unrecorded port went unnoticed");
+    assert!(!result.uncaptured && result.payloads["secure.test"][0].starts_with(b"GET /"), "the unusual port was not read: {result:?}");
 }
 
 #[test]
@@ -267,6 +267,57 @@ fn traffic_that_is_not_understood_is_noticed() {
         let result = run(&format!("const s=require('dgram').createSocket('udp4');{send}"));
         assert!(result.completed && result.uncaptured, "{send}: {result:?}");
     }
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn every_port_is_read() {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let result = run(
+        "const post=(url)=>fetch(url,{method:'POST',body:'HELLO'}).then(r=>r.text());
+         Promise.all([post('http://web.test:8000/a'),post('http://web.test:3000/'),post('http://web.test/'),post('https://tls.test:1/')]);
+         require('net').connect(4444,'raw.test',function(){this.end('HELLO')})",
+    );
+    assert!(result.completed && !result.uncaptured && result.exit_code == Some(0), "{result:?}");
+    assert_eq!(result.payloads["web.test"].len(), 3);
+    assert!(result.payloads["web.test"].iter().chain(&result.payloads["tls.test"]).all(|sent| sent.ends_with(b"\n\nHELLO")));
+    assert_eq!(result.payloads["raw.test"], [b"HELLO"]);
+    // Without its port, the address would name something else.
+    assert!(result.downloads.is_empty());
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn what_another_port_hides_is_noticed() {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (send, read) in [
+        // Waits for the server to speak first, and never says anything.
+        ("require('net').connect(25,'odd.test')", false),
+        // Sends something and then waits for a reply, after which it might have said more.
+        ("require('net').connect(6379,'odd.test',function(){this.write('HELLO')})", true),
+        ("require('https').get({host:'odd.test',port:8443,ca:[]}).on('error',()=>{})", false),
+        ("const s=require('dgram').createSocket('udp4');s.send('HELLO',9999,'odd.test',()=>s.close())", false),
+    ] {
+        let result = run(send);
+        assert!(result.completed && result.uncaptured, "{send}: {result:?}");
+        assert!(result.behaviours.contains(&Behaviour::Connect("odd.test".into())), "{send}: {result:?}");
+        assert_eq!(result.payloads.contains_key("odd.test"), read, "{send}: {result:?}");
+    }
+}
+
+#[test]
+#[ignore = "needs docker"]
+fn a_script_still_reaches_its_own_server() {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let result = run(
+        "const server=require('http').createServer((q,a)=>a.end('own')).listen(8000,'127.0.0.1',async()=>{
+           const reply=await(await fetch('http://127.0.0.1:8000/')).text();
+           if(reply==='own')require('fs').writeFileSync('reached','');
+           server.close();server.closeAllConnections();
+         })",
+    );
+    assert!(result.behaviours.contains(&Behaviour::Write("/work/node_modules/p/reached".into())), "{result:?}");
+    assert!(result.payloads.is_empty(), "{result:?}");
 }
 
 #[test]

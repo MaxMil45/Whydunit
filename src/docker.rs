@@ -132,10 +132,12 @@ pub struct DockerRunner {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum SinkEvent {
-    Ready,
+    /// `every_port` says whether it also reads ports that have no server of their own.
+    Ready { every_port: bool },
     /// Traffic arrived that could not be read.
     Unread,
     Dns { host: String },
+    /// Raw bytes that are no such request come with an empty method and address.
     Http { host: String, method: String, url: String, replayed: bool, request_b64: String },
 }
 
@@ -303,6 +305,8 @@ impl DockerRunner {
             "--network", "none", "-v", &resolv, "-v", &downloads, "--cap-drop", "ALL", "--cap-add", "NET_BIND_SERVICE",
             // The downloads may belong to another user on the computer they came from.
             "--cap-add", "DAC_OVERRIDE",
+            // It moves traffic for unusual ports to one it reads, in its own network only.
+            "--cap-add", "NET_ADMIN",
         ];
         // Servers must agree with the moved clock, or their certificates would look too old.
         let clock = ["-e", "LD_PRELOAD=/opt/whydunit/clock.so"];
@@ -310,7 +314,7 @@ impl DockerRunner {
         let sink = self.create(image::tag(), "sink", &options, "/opt/whydunit/sink.js", self.timeout)?;
         sink.start()?;
         let deadline = Instant::now() + SINK_START_LIMIT;
-        while !sink.sink_events()?.iter().any(|event| matches!(event, SinkEvent::Ready)) {
+        while !sink.sink_events()?.iter().any(|event| matches!(event, SinkEvent::Ready { .. })) {
             if Instant::now() >= deadline {
                 bail!("the fake internet did not start");
             }
@@ -841,7 +845,8 @@ fn collect(output: &Path, events: Vec<SinkEvent>, user: &str) -> anyhow::Result<
     }
 
     let trace = parse_traces(&traces, "/work");
-    result.uncaptured = trace.uncaptured;
+    let every_port = events.iter().any(|event| matches!(event, SinkEvent::Ready { every_port: true }));
+    result.uncaptured = trace.uncaptured || (trace.other_port && !every_port);
     result.behaviours = trace.behaviours.into_iter().map(normalise).collect();
     result.problem = if let Some(problem) = trace.problem {
         Some(problem.to_owned())
@@ -860,7 +865,7 @@ fn collect(output: &Path, events: Vec<SinkEvent>, user: &str) -> anyhow::Result<
 
     for event in events {
         match event {
-            SinkEvent::Ready => {}
+            SinkEvent::Ready { .. } => {}
             SinkEvent::Unread => result.uncaptured = true,
             SinkEvent::Dns { host } => {
                 result.behaviours.insert(normalise(Behaviour::Connect(host)));
@@ -898,6 +903,20 @@ mod tests {
     }
 
     const EXIT: (&str, &str) = ("exit.json", r#"{"exit_code":0}"#);
+
+    #[test]
+    fn a_port_the_fake_internet_could_not_read_is_noticed() {
+        let to = |ip| format!(r#"1.0 connect(3<socket:[1]>, {{sa_family=AF_INET, sin_port=htons(8000), sin_addr=inet_addr("{ip}")}}, 16) = 0"#);
+        for (ip, event, uncaptured) in [
+            ("127.1.0.0", r#"{"kind":"ready","every_port":true}"#, false),
+            ("127.1.0.0", r#"{"kind":"ready","every_port":false}"#, true),
+            // A script's own server is never read.
+            ("127.0.0.1", r#"{"kind":"ready","every_port":true}"#, true),
+        ] {
+            let result = collected(&[EXIT, ("trace.7", &to(ip))], vec![serde_json::from_str(event).unwrap()]);
+            assert_eq!(result.uncaptured, uncaptured, "{ip} {event}");
+        }
+    }
     const UNCHANGED: (&str, &str) = ("changes.json", r#"{"written":[],"deleted":[],"linked":[],"altered":[]}"#);
 
     #[test]

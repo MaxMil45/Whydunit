@@ -83,19 +83,7 @@ pub fn each_alone(
 /// Judges one host, or a shared name such as `*.evil.test`. Returns `None` if nothing
 /// went there. `runs` alternates between the two sets, starting with the first.
 pub fn judge(name: &str, runs: &[RunResult], pair: &[Secrets; 2]) -> Option<Influence> {
-    let shared = Behaviour::Connect(name.to_owned());
-    let hosts = |run: &RunResult| -> BTreeSet<String> {
-        let named = run.behaviours.iter().filter_map(|behaviour| match behaviour {
-            Behaviour::Connect(host) => Some(host),
-            _ => None,
-        });
-        named
-            .chain(run.payloads.keys())
-            .filter(|host| *host == name || matches(&shared, &Behaviour::Connect((*host).clone())))
-            .cloned()
-            .collect()
-    };
-    let used: Vec<BTreeSet<String>> = runs.iter().map(hosts).collect();
+    let used: Vec<BTreeSet<String>> = runs.iter().map(|run| hosts(name, run)).collect();
     if used.iter().all(BTreeSet::is_empty) {
         return None;
     }
@@ -133,6 +121,26 @@ pub fn judge(name: &str, runs: &[RunResult], pair: &[Secrets; 2]) -> Option<Infl
         (Some(_), Some(_)) if runs.iter().zip(&used).all(|(run, hosts)| !run.uncaptured && recorded(run, hosts)) => Influence::NotObserved,
         _ => Influence::Inconclusive,
     })
+}
+
+/// Whether a host was contacted without anything that was sent there being read.
+pub fn only_contacted<'a>(name: &str, runs: impl Iterator<Item = &'a RunResult>) -> bool {
+    let used: Vec<_> = runs.map(|run| (run, hosts(name, run))).collect();
+    used.iter().any(|(_, hosts)| !hosts.is_empty()) && used.iter().all(|(run, hosts)| hosts.iter().all(|host| !run.payloads.contains_key(host)))
+}
+
+/// The hosts in one run that a name, which may be shared, stands for.
+fn hosts(name: &str, run: &RunResult) -> BTreeSet<String> {
+    let shared = Behaviour::Connect(name.to_owned());
+    let named = run.behaviours.iter().filter_map(|behaviour| match behaviour {
+        Behaviour::Connect(host) => Some(host),
+        _ => None,
+    });
+    named
+        .chain(run.payloads.keys())
+        .filter(|host| *host == name || matches(&shared, &Behaviour::Connect((*host).clone())))
+        .cloned()
+        .collect()
 }
 
 fn recorded(run: &RunResult, hosts: &BTreeSet<String>) -> bool {

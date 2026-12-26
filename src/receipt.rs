@@ -269,6 +269,9 @@ fn details(finding: &Finding, packages: &[Package], conclusions: &Conclusions) -
         } else {
             rows.push(("Secret", "no result was available for this contact".into()));
         }
+        if conclusions.only_contacted.contains(host) {
+            rows.push(("", "Only the contact was seen. Nothing that was sent there could be read".into()));
+        }
         if let Some(names) = conclusions.depends_on.get(host) {
             let names: Vec<_> = names.iter().map(|name| format!("only the fake {name}")).collect();
             rows.push(("", format!("Swapping {} was enough to change it", names.join(", or "))));
@@ -570,6 +573,20 @@ This covers one tested setup: Linux, a fake internet, fake secrets, two dates an
             let text = receipt(&[contact(proven(&[&["a"]]))], Some(influence));
             assert!(text.contains(&format!("  Secret    {words}\n")), "{text}");
         }
+    }
+
+    #[test]
+    fn a_contact_that_could_not_be_read_says_so() {
+        let mut conclusions = Conclusions {
+            findings: vec![contact(proven(&[&["a"]]))],
+            influence: BTreeMap::from([("x.test".into(), Influence::Inconclusive)]),
+            ..Default::default()
+        };
+        let unread = "affect what was sent\n            Only the contact was seen. Nothing that was sent there could be read\n";
+        assert!(!render(&[], &conclusions).contains("Only the contact"));
+        conclusions.only_contacted.insert("x.test".into());
+        let text = render(&[], &conclusions);
+        assert!(text.contains(unread) && !text.contains("was found in"), "{text}");
     }
 
     #[test]

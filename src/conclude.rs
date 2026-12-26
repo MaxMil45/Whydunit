@@ -1,7 +1,7 @@
 //! Runs a whole investigation: what happened, what caused it, and what it did with secrets.
 
 use crate::{
-    influence::{Influence, each_alone, judge, swap},
+    influence::{Influence, each_alone, judge, only_contacted, swap},
     model::{Behaviour, Factors, Project, RunResult, RunSpec, Runner, Stage},
     secrets::Secrets,
     verdict::{Finding, Investigation, Verdict, investigate, packages_in, run_enabled},
@@ -29,6 +29,10 @@ pub struct Conclusions {
     /// Where no secret could be recognised in what was sent but it still changed: the
     /// secrets that change it when swapped alone.
     pub depends_on: BTreeMap<String, BTreeSet<String>>,
+    /// Hosts that were contacted without anything sent there being read, so that whether a
+    /// secret went there is unknown.
+    #[serde(default)]
+    pub only_contacted: BTreeSet<String>,
     /// Why a real install might not do the same, when downloads were replayed.
     #[serde(default)]
     pub unsettled: BTreeSet<String>,
@@ -49,6 +53,7 @@ impl Conclusions {
         self.influence.clear();
         self.by_cause.clear();
         self.depends_on.clear();
+        self.only_contacted.clear();
     }
 }
 
@@ -124,6 +129,11 @@ pub fn conclude(runner: &dyn Runner, project: &Project, factors: &Factors, pair:
             conclusions.by_cause.insert(host.clone(), each);
         }
         conclusions.influence.insert(host.clone(), overall);
+    }
+    for (host, influence) in &conclusions.influence {
+        if *influence == Influence::Inconclusive && only_contacted(host, swapped.values().flatten()) {
+            conclusions.only_contacted.insert(host.clone());
+        }
     }
     // The swap changed every secret at once. Only when none was recognised is it unclear which.
     for (host, enabled) in changed_in {
@@ -394,6 +404,26 @@ mod tests {
 
     fn token_found() -> Influence {
         Influence::Influences { found: BTreeSet::from(["~/.aws/credentials".to_owned()]) }
+    }
+
+    #[test]
+    fn only_a_contact_that_was_never_read_is_called_that() {
+        struct Unread(bool);
+        impl Runner for Unread {
+            fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
+                let host = spec.enabled.contains(&p("p")).then(|| "x.test".to_owned());
+                let read = host.iter().filter(|_| self.0).map(|host| (host.clone(), vec![b"hello".to_vec()])).collect();
+                let behaviours = host.into_iter().map(Behaviour::Connect).collect();
+                Ok(RunResult { completed: true, exit_code: Some(0), uncaptured: true, behaviours, payloads: read, ..Default::default() })
+            }
+        }
+        for partly_read in [false, true] {
+            let mut found = Conclusions::default();
+            let project = Project::Folder(".".into());
+            conclude(&Unread(partly_read), &project, &Factors::from([p("p")]), &Secrets::pair(), &mut found).unwrap();
+            assert_eq!(found.influence["x.test"], Influence::Inconclusive);
+            assert_eq!(found.only_contacted.contains("x.test"), !partly_read);
+        }
     }
 
     #[test]

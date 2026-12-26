@@ -2,7 +2,7 @@
 FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 # Compilers are here because some packages build native code when installed.
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
-      strace openssl ca-certificates python3 make g++ \
+      strace nftables openssl ca-certificates python3 make g++ \
     && rm -rf /var/lib/apt/lists/*
 # npm 12 blocks install scripts by default, which would hide the behaviour under test.
 RUN test "$(npm --version | cut -d. -f1)" = 11
