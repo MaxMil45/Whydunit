@@ -1,0 +1,15 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "build-helper": "1.0.0",
+    "config-reader": "1.0.0",
+    "shell-user": "1.0.0",
+    "slow-starter": "1.0.0",
+    "temp-user": "1.0.0",
+    "git-builder": "git+file:///work/repos/git-builder.git#4444444444444444444444444444444444444444",
+    "git-plain": "git+file:///work/repos/git-plain.git#5555555555555555555555555555555555555555",
+    "reg-prepare": "1.0.0"
+  }
+}
