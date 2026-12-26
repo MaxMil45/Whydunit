@@ -30,11 +30,11 @@ async function main() {
           event,
           path: pkgPath,
           stdio: 'inherit',
-          binPaths: true,
           env: { ...process.env, npm_command: 'install' },
         });
         code = result.code ?? 0;
       } catch (err) {
+        if (typeof err?.code !== 'number' && !err?.signal) throw err;
         code = typeof err?.code === 'number' && err.code > 0 ? err.code : 1;
       }
       if (code !== 0) {

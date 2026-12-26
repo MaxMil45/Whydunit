@@ -525,6 +525,7 @@ fs.writeFileSync('/input/package-lock.json', JSON.stringify({
   },
 }));
 const { uid, gid } = fs.statSync('/home/node');
+execFileSync('chown', ['-R', `${uid}:${gid}`, repos]);
 const out = spawnSync('node', ['/opt/whydunit/fetch.js'], {
   encoding: 'utf8',
   uid,
