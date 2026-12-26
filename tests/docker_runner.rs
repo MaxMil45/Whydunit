@@ -275,7 +275,7 @@ fn every_port_is_read() {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let result = run(
         "const post=(url)=>fetch(url,{method:'POST',body:'HELLO'}).then(r=>r.text());
-         Promise.all([post('http://web.test:8000/a'),post('http://web.test:3000/'),post('http://web.test/'),post('https://tls.test:1/')]);
+         Promise.all([post('http://web.test:8000/a'),post('http://web.test:3000/'),post('http://web.test/'),post('https://tls.test:2222/')]);
          require('net').connect(4444,'raw.test',function(){this.end('HELLO')})",
     );
     assert!(result.completed && !result.uncaptured && result.exit_code == Some(0), "{result:?}");
