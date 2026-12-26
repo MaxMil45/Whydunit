@@ -150,6 +150,9 @@ pub fn conclude(runner: &dyn Runner, project: &Project, factors: &Factors, pair:
 /// Everything needed to check one experiment by hand.
 #[derive(Serialize)]
 pub struct Record {
+    /// Whether packages were loaded, instead of installed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub importing: bool,
     pub stage: Stage,
     pub enabled: Factors,
     pub secrets: Secrets,
@@ -176,7 +179,13 @@ impl Runner for Recorder<'_> {
     fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
         let result = self.runner.run(spec)?;
         let record =
-            Record { stage: spec.stage, enabled: spec.enabled.clone(), secrets: spec.secrets.clone(), result: result.clone() };
+            Record {
+                importing: matches!(spec.project, Project::Installed(_)),
+                stage: spec.stage,
+                enabled: spec.enabled.clone(),
+                secrets: spec.secrets.clone(),
+                result: result.clone(),
+            };
         self.runs.lock().expect("no run panicked").push(record);
         Ok(result)
     }
@@ -191,6 +200,8 @@ pub struct SavedSecrets {
 /// One decoded experiment from either a legacy array log or a compact format-2 log.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct SavedRecord {
+    #[serde(default)]
+    pub importing: bool,
     pub stage: Stage,
     pub enabled: Factors,
     pub secrets: SavedSecrets,
@@ -211,6 +222,8 @@ struct CompactLog {
 
 #[derive(Serialize, Deserialize)]
 struct CompactRun {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    importing: bool,
     stage: Stage,
     enabled: Factors,
     secrets: usize,
@@ -233,6 +246,8 @@ struct CompactResult {
     payloads: BTreeMap<String, Vec<Vec<u8>>>,
     downloads: BTreeSet<String>,
     unanswered: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    not_loaded: BTreeMap<String, String>,
 }
 
 /// Saves experiments as compact JSON. Each behaviour and secret set is stored once;
@@ -287,6 +302,7 @@ pub fn write_runs(file: &Path, runs: &[Record]) -> anyhow::Result<()> {
         }
         let missing: Vec<usize> = common.iter().copied().filter(|id| !present.contains(id)).collect();
         compact_runs.push(CompactRun {
+            importing: run.importing,
             stage: run.stage,
             enabled: run.enabled.clone(),
             secrets: secret_id,
@@ -302,6 +318,7 @@ pub fn write_runs(file: &Path, runs: &[Record]) -> anyhow::Result<()> {
                 payloads: run.result.payloads.clone(),
                 downloads: run.result.downloads.clone(),
                 unanswered: run.result.unanswered.clone(),
+                not_loaded: run.result.not_loaded.clone(),
             },
         });
     }
@@ -344,6 +361,7 @@ pub fn decode_runs(bytes: &[u8]) -> anyhow::Result<Vec<SavedRecord>> {
             behaviours.insert(lookup(id)?);
         }
         records.push(SavedRecord {
+            importing: run.importing,
             stage: run.stage,
             enabled: run.enabled,
             secrets,
@@ -358,6 +376,7 @@ pub fn decode_runs(bytes: &[u8]) -> anyhow::Result<Vec<SavedRecord>> {
                 payloads: run.result.payloads,
                 downloads: run.result.downloads,
                 unanswered: run.result.unanswered,
+                not_loaded: run.result.not_loaded,
             },
         });
     }
@@ -546,6 +565,7 @@ mod tests {
     fn saved_from(runs: &[Record]) -> Vec<SavedRecord> {
         runs.iter()
             .map(|r| SavedRecord {
+                importing: r.importing,
                 stage: r.stage,
                 enabled: r.enabled.clone(),
                 secrets: SavedSecrets { values: r.secrets.values().iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect() },
@@ -573,8 +593,10 @@ mod tests {
                 payloads: BTreeMap::from([("x.test".into(), vec![b"hello".to_vec()])]),
                 downloads: BTreeSet::from(["https://example.test/a.tgz".into()]),
                 unanswered: BTreeSet::from(["u.test".into()]),
+                not_loaded: if i == 7 { BTreeMap::from([("p".into(), "it broke".into())]) } else { BTreeMap::new() },
             };
             runs.push(Record {
+                importing: i > 6,
                 stage: if i < 5 { Stage::Baseline } else { Stage::Confirm },
                 enabled: Factors::from([p("pkg")]),
                 secrets: if i < 8 { a.clone() } else { b.clone() },

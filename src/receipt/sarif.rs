@@ -56,21 +56,25 @@ fn rule(behaviour: &Behaviour) -> (&'static str, &'static str) {
 }
 
 /// A fixed FNV-1a hash of structured fields, independent of lockfile layout and versions.
-fn fingerprint(uri: &str, behaviour: &Behaviour, places: &BTreeSet<&str>) -> String {
-    let bytes = serde_json::to_vec(&(uri, behaviour, places)).unwrap();
+fn fingerprint(uri: &str, behaviour: &Behaviour, places: &BTreeSet<&str>, importing: bool) -> String {
+    let mut bytes = serde_json::to_vec(&(uri, behaviour, places)).unwrap();
+    if importing {
+        bytes.extend(b"import");
+    }
     let hash = bytes.into_iter().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3));
     format!("{hash:016x}:1")
 }
 
-pub fn sarif(lock: &Path, packages: &[Package], conclusions: &Conclusions, error: Option<&str>) -> Value {
-    let uri = uri(lock);
-    let lines = if conclusions.findings.is_empty() { BTreeMap::new() } else { lines(&fs::read_to_string(lock).unwrap_or_default()) };
-    let mut rules = BTreeMap::new();
+type Rules = BTreeMap<String, Value>;
+
+fn results(uri: &str, lines: &BTreeMap<String, usize>, packages: &[Package], conclusions: &Conclusions, importing: bool, rules: &mut Rules) -> Vec<Value> {
     let mut results = Vec::new();
     for finding in ordered(conclusions) {
         let behaviour = &finding.behaviour;
         let (id, description) = rule(behaviour);
-        rules.entry(id).or_insert_with(|| json!({"id": id, "shortDescription": {"text": description}}));
+        let id = if importing { format!("import-{id}") } else { id.to_owned() };
+        let description = if importing { description.replace("during install", "when a package is imported") } else { description.to_owned() };
+        rules.entry(id.clone()).or_insert_with(|| json!({"id": id, "shortDescription": {"text": description}}));
         let mut places = BTreeSet::new();
         let mut level = "note";
         if let Verdict::Proven { causes } = &finding.verdict {
@@ -84,7 +88,8 @@ pub fn sarif(lock: &Path, packages: &[Package], conclusions: &Conclusions, error
             level = "error";
         }
         let (verb, what) = action(behaviour);
-        let mut message = format!("{verb} {what} ({})", status(finding));
+        let when = if importing { " when imported" } else { "" };
+        let mut message = format!("{verb} {what}{when} ({})", status(finding));
         for (label, value) in details(finding, packages, conclusions) {
             write!(message, ". {} {value}", label.trim()).unwrap();
         }
@@ -101,15 +106,33 @@ pub fn sarif(lock: &Path, packages: &[Package], conclusions: &Conclusions, error
         }
         results.push(json!({
             "ruleId": id, "level": level, "message": {"text": text}, "locations": locations,
-            "partialFingerprints": {"primaryLocationLineHash": fingerprint(&uri, behaviour, &places)}
+            "partialFingerprints": {"primaryLocationLineHash": fingerprint(uri, behaviour, &places, importing)}
         }));
     }
-    let complete = error.is_none() && !conclusions.is_incomplete();
+    results
+}
+
+pub fn sarif(lock: &Path, packages: &[Package], conclusions: &Conclusions, error: Option<&str>, imports: Option<&Imports>) -> Value {
+    let uri = uri(lock);
+    let nothing = conclusions.findings.is_empty() && imports.is_none_or(|i| i.conclusions.findings.is_empty());
+    let lines = if nothing { BTreeMap::new() } else { lines(&fs::read_to_string(lock).unwrap_or_default()) };
+    let mut rules = Rules::new();
+    let mut found = results(&uri, &lines, packages, conclusions, false, &mut rules);
+    let mut notes = Vec::new();
+    if let Some(imports) = imports {
+        found.extend(results(&uri, &lines, &imports.packages, &imports.conclusions, true, &mut rules));
+        if !imports.not_checked.is_empty() {
+            let text = format!("{}. See the Whydunit report for details.", not_checked_words(imports.not_checked.len()));
+            notes.push(json!({"level": "warning", "message": {"text": text}}));
+        }
+    }
+    let complete = error.is_none() && !conclusions.is_incomplete() && !imports.is_some_and(|i| i.conclusions.is_incomplete());
     let mut invocation = json!({"executionSuccessful": complete});
     if !complete {
-        invocation["toolExecutionNotifications"] = json!([{
-            "level": "error", "message": {"text": "Incomplete investigation. See the Whydunit report for details."}
-        }]);
+        notes.push(json!({"level": "error", "message": {"text": "Incomplete investigation. See the Whydunit report for details."}}));
+    }
+    if !notes.is_empty() {
+        invocation["toolExecutionNotifications"] = json!(notes);
     }
     json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -117,7 +140,7 @@ pub fn sarif(lock: &Path, packages: &[Package], conclusions: &Conclusions, error
         "runs": [{
             "tool": {"driver": {"name": "Whydunit", "version": env!("CARGO_PKG_VERSION"), "rules": rules.into_values().collect::<Vec<_>>()}},
             "invocations": [invocation],
-            "results": results
+            "results": found
         }]
     })
 }
@@ -148,7 +171,7 @@ mod tests {
         }
         c.influence.insert(attack.into(), Influence::Influences { found: BTreeSet::new() });
         fs::write(&file, lock).unwrap();
-        let report = sarif(&file, &[], &c, None);
+        let report = sarif(&file, &[], &c, None, None);
         let run = &report["runs"][0];
         assert_eq!(run["tool"]["driver"]["rules"].as_array().unwrap().len(), 3);
         assert_eq!(run["invocations"][0]["executionSuccessful"], true);
@@ -161,7 +184,7 @@ mod tests {
         let line = |r: &Value| r["locations"][0]["physicalLocation"]["region"]["startLine"].as_u64().unwrap();
         assert_eq!(line(&results[0]), 5);
         fs::write(&file, lock.replace("\"packages\": {", "\"packages\": {\n    \"node_modules/other\": {},")).unwrap();
-        let after = sarif(&file, &[], &c, None);
+        let after = sarif(&file, &[], &c, None, None);
         let first = &after["runs"][0]["results"][0];
         assert_eq!(line(first), 6);
         assert_eq!(first["partialFingerprints"], results[0]["partialFingerprints"]);
@@ -171,7 +194,7 @@ mod tests {
     fn sarif_does_not_invent_a_line_or_hide_a_coverage_gap() {
         let mut c = Conclusions { untested: Some("failed".into()), ..Default::default() };
         c.findings.push(Finding { behaviour: Behaviour::Write("x".into()), rewritten: BTreeSet::new(), verdict: Verdict::Intermittent { seen: 2 } });
-        let report = sarif(Path::new("a #?/package-lock.json"), &[], &c, None);
+        let report = sarif(Path::new("a #?/package-lock.json"), &[], &c, None, None);
         let run = &report["runs"][0];
         assert_eq!(run["invocations"][0]["executionSuccessful"], false);
         let location = &run["results"][0]["locations"][0]["physicalLocation"];

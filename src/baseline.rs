@@ -3,6 +3,7 @@
 use crate::{
     conclude::Conclusions,
     docker::Package,
+    imports::Imports,
     lockfile::Locked,
     influence::Influence,
     model::{Behaviour, Factor},
@@ -24,9 +25,12 @@ pub struct Baseline {
     pub(crate) locked: Option<BTreeMap<String, Locked>>,
     #[serde(flatten)]
     pub(crate) conclusions: Conclusions,
+    /// Missing when packages were not loaded, or in results saved before that was possible.
+    #[serde(default)]
+    pub imports: Option<Imports>,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Comparison {
     pub new: BTreeSet<Behaviour>,
     pub unchanged: BTreeSet<Behaviour>,
@@ -73,86 +77,103 @@ impl Baseline {
         ensure!(saved.version == env!("CARGO_PKG_VERSION"), "the result must come from version {}", env!("CARGO_PKG_VERSION"));
         if saved.error.is_some() {
             saved.conclusions.forget_secrets();
+            if let Some(imports) = &mut saved.imports {
+                imports.conclusions.forget_secrets();
+            }
         }
         saved.validate()?;
         Ok(saved)
     }
 
     fn validate(&self) -> anyhow::Result<()> {
-        let packages: BTreeSet<_> = self.packages.iter().map(|p| &p.location).collect();
-        ensure!(packages.len() == self.packages.len(), "duplicate package in result");
-        let c = &self.conclusions;
-        ensure!(!packages.is_empty() || (c.findings.is_empty() && c.untested.is_none()), "the result has no packages to test");
-        let mut seen = BTreeSet::new();
-        let mut contacts = BTreeSet::new();
-        for finding in &c.findings {
-            ensure!(seen.insert(&finding.behaviour), "duplicate finding in result");
-            if let Behaviour::Connect(host) = &finding.behaviour {
-                contacts.insert(host);
-            }
-            match &finding.verdict {
-                Verdict::Proven { causes } => {
-                    ensure!(!causes.is_empty(), "missing cause in result");
-                    for cause in causes {
-                        ensure!(cause.iter().any(|f| matches!(f, Factor::Package(_))), "missing package in cause");
-                        for factor in cause {
-                            if let Factor::Package(p) = factor {
-                                ensure!(packages.contains(p), "unknown package in cause");
-                            }
-                        }
-                    }
-                    if let Behaviour::Connect(host) = &finding.behaviour && c.influence.contains_key(host) && causes.len() > 1 {
-                        let each = c.by_cause.get(host).context("missing per-cause secret results in result")?;
-                        ensure!(each.len() == causes.len() && causes.iter().all(|cause| each.iter().any(|e| &e.cause == cause)),
-                            "wrong per-cause secret results in result");
-                    }
-                }
-                Verdict::Intermittent { seen } => ensure!((1..REPEATS).contains(&usize::from(*seen)), "invalid run count in result"),
-                Verdict::Inconclusive { reason } => ensure!(!reason.is_empty(), "missing reason in result"),
-            }
-        }
-        ensure!(c.influence.keys().all(|h| contacts.contains(h))
-            && c.by_cause.keys().chain(c.depends_on.keys()).all(|h| c.influence.contains_key(h)),
-            "unmatched secret result in result");
-        Ok(())
+        validate(&self.packages, &self.conclusions)?;
+        self.imports.as_ref().map_or(Ok(()), |imports| validate(&imports.packages, &imports.conclusions))
     }
 
     pub fn compare(&self, packages: &[Package], current: &Conclusions) -> Comparison {
-        let old = &self.conclusions;
-        let mut previous: BTreeMap<_, _> = old.findings.iter().map(|f| (&f.behaviour, f)).collect();
-        let mut result = Comparison {
-            new_untested: current.untested.is_some()
-                && untested_reason(current.untested.as_deref()) != untested_reason(old.untested.as_deref()),
-            new_unsettled: current.unsettled.difference(&old.unsettled).cloned().collect(),
-            ..Default::default()
-        };
-        for finding in &current.findings {
-            let key = &finding.behaviour;
-            if let Some(before) = previous.remove(key) {
-                if same_cause(before, finding) {
-                    let change = secret_change(key, old, current);
-                    if change != SecretChange::Review {
-                        if change == SecretChange::Resolved {
-                            result.resolved.insert(key.clone());
+        differences(&self.packages, &self.conclusions, packages, current)
+    }
+
+    /// Everything is new when the accepted result did not load packages.
+    pub fn compare_imports(&self, now: &Imports) -> Comparison {
+        let none = Imports::default();
+        let before = self.imports.as_ref().unwrap_or(&none);
+        differences(&before.packages, &before.conclusions, &now.packages, &now.conclusions)
+    }
+}
+
+fn validate(all: &[Package], c: &Conclusions) -> anyhow::Result<()> {
+    let packages: BTreeSet<_> = all.iter().map(|p| &p.location).collect();
+    ensure!(packages.len() == all.len(), "duplicate package in result");
+    ensure!(!packages.is_empty() || (c.findings.is_empty() && c.untested.is_none()), "the result has no packages to test");
+    let mut seen = BTreeSet::new();
+    let mut contacts = BTreeSet::new();
+    for finding in &c.findings {
+        ensure!(seen.insert(&finding.behaviour), "duplicate finding in result");
+        if let Behaviour::Connect(host) = &finding.behaviour {
+            contacts.insert(host);
+        }
+        match &finding.verdict {
+            Verdict::Proven { causes } => {
+                ensure!(!causes.is_empty(), "missing cause in result");
+                for cause in causes {
+                    ensure!(cause.iter().any(|f| matches!(f, Factor::Package(_))), "missing package in cause");
+                    for factor in cause {
+                        if let Factor::Package(p) = factor {
+                            ensure!(packages.contains(p), "unknown package in cause");
                         }
-                        result.unchanged.insert(key.clone());
-                        continue;
                     }
                 }
-                result.changed.insert(key.clone());
+                if let Behaviour::Connect(host) = &finding.behaviour && c.influence.contains_key(host) && causes.len() > 1 {
+                    let each = c.by_cause.get(host).context("missing per-cause secret results in result")?;
+                    ensure!(each.len() == causes.len() && causes.iter().all(|cause| each.iter().any(|e| &e.cause == cause)),
+                        "wrong per-cause secret results in result");
+                }
             }
-            result.new.insert(key.clone());
+            Verdict::Intermittent { seen } => ensure!((1..REPEATS).contains(&usize::from(*seen)), "invalid run count in result"),
+            Verdict::Inconclusive { reason } => ensure!(!reason.is_empty(), "missing reason in result"),
         }
-        result.gone.extend(previous.into_keys().cloned());
-        let versions: BTreeMap<_, _> = self.packages.iter().map(|p| (&p.location, &p.version)).collect();
-        for p in packages {
-            if let Some(&before) = versions.get(&p.location) && before != &p.version {
-                result.previous_versions.insert(p.location.clone(), before.clone());
-                result.versions.push(format!("{}: {before} -> {}", p.location, p.version));
-            }
-        }
-        result
     }
+    ensure!(c.influence.keys().all(|h| contacts.contains(h))
+        && c.by_cause.keys().chain(c.depends_on.keys()).all(|h| c.influence.contains_key(h)),
+        "unmatched secret result in result");
+    Ok(())
+}
+
+fn differences(accepted: &[Package], old: &Conclusions, packages: &[Package], current: &Conclusions) -> Comparison {
+    let mut previous: BTreeMap<_, _> = old.findings.iter().map(|f| (&f.behaviour, f)).collect();
+    let mut result = Comparison {
+        new_untested: current.untested.is_some()
+            && untested_reason(current.untested.as_deref()) != untested_reason(old.untested.as_deref()),
+        new_unsettled: current.unsettled.difference(&old.unsettled).cloned().collect(),
+        ..Default::default()
+    };
+    for finding in &current.findings {
+        let key = &finding.behaviour;
+        if let Some(before) = previous.remove(key) {
+            if same_cause(before, finding) {
+                let change = secret_change(key, old, current);
+                if change != SecretChange::Review {
+                    if change == SecretChange::Resolved {
+                        result.resolved.insert(key.clone());
+                    }
+                    result.unchanged.insert(key.clone());
+                    continue;
+                }
+            }
+            result.changed.insert(key.clone());
+        }
+        result.new.insert(key.clone());
+    }
+    result.gone.extend(previous.into_keys().cloned());
+    let versions: BTreeMap<_, _> = accepted.iter().map(|p| (&p.location, &p.version)).collect();
+    for p in packages {
+        if let Some(&before) = versions.get(&p.location) && before != &p.version {
+            result.previous_versions.insert(p.location.clone(), before.clone());
+            result.versions.push(format!("{}: {before} -> {}", p.location, p.version));
+        }
+    }
+    result
 }
 
 fn untested_reason(reason: Option<&str>) -> Option<&str> {
@@ -244,7 +265,7 @@ mod tests {
         assert!(!diff.fails());
         assert_eq!(diff.unchanged.len(), 1);
         assert_eq!(diff.previous_versions["tool"], "1");
-        let page = crate::receipt::report(&packages, &current, None, &BTreeSet::new(), None, Some(&diff));
+        let page = crate::receipt::report(&packages, &current, None, &BTreeSet::new(), None, Some(&diff), None);
         assert!(page.contains("UNCHANGED") && page.contains(r"1 -&gt; 2&lt;script&gt;\u{202e}"));
         current.findings.clear();
         current.influence.clear();
@@ -309,5 +330,21 @@ mod tests {
         assert!(!baseline.compare(&[], &current).fails());
         current.by_cause.get_mut("x.test").unwrap()[0].influence = Influence::Inconclusive;
         assert!(baseline.compare(&[], &current).fails());
+    }
+
+    #[test]
+    fn imports_are_compared_on_their_own_and_may_be_missing_from_the_baseline() {
+        let mut saved = example();
+        assert!(saved.imports.is_none());
+        let found = || Imports { packages: example().packages, conclusions: example().conclusions, ..Default::default() };
+        let diff = saved.compare_imports(&found());
+        assert!(diff.fails() && diff.new.len() == 1);
+        assert!(!saved.compare_imports(&Imports::default()).fails());
+        saved.imports = Some(found());
+        saved.validate().unwrap();
+        assert!(!saved.compare_imports(&found()).fails());
+        assert_eq!(saved.compare_imports(&Imports::default()).gone.len(), 1);
+        saved.imports.as_mut().unwrap().packages.clear();
+        assert!(saved.validate().is_err());
     }
 }

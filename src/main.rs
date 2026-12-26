@@ -10,15 +10,16 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use whydunit::{
-    baseline::Baseline,
+    baseline::{Baseline, Comparison},
     compare::compare,
-    conclude::{Conclusions, Recorder, conclude, write_runs},
+    conclude::{Conclusions, Record, Recorder, conclude, write_runs},
     docker::{self, DockerRunner, Package, check_project},
     gate::{Outcome, conditions, passes, run_scenario},
+    imports::{self, Imports},
     lockfile::{Locked, explain, locked},
-    model::{Factor, Factors, RunResult, RunSpec, Runner, Stage},
+    model::{Factor, Factors, Project, RunResult, RunSpec, Runner, Stage},
     progress::Progress,
-    receipt::{RETRY_WARNING, printable, render_attention, render_changes, render_comparison, report, sarif},
+    receipt::{NOT_IMPORTED, RETRY_WARNING, printable, render_attention, render_changes, render_comparison, render_imports, report, sarif},
     replay::{conclude_replayed, record, refusal},
     runs,
     secrets::Secrets,
@@ -34,6 +35,7 @@ Usage: whydunit npm [folder] [options]
 Options:
   --allow-downloads               record the public files an install asks for, then replay them
   --allow-downloads-from <hosts>  the same, but only from these hosts (a.com,b.com)
+  --check-imports                 also load each direct dependency after the install, and watch what its code does
   --baseline <file>               compare with an accepted --json result
   --fail-on-findings              exit with 1 for findings, untested cases or doubts (only new ones with a baseline or compare)
   --report <file.html>            save a self-contained HTML report
@@ -94,6 +96,7 @@ struct NpmOptions<'a> {
     log: Option<&'a str>,
     fail_on_findings: bool,
     allow_downloads: bool,
+    check_imports: bool,
     /// Empty when any host will do.
     hosts: BTreeSet<String>,
 }
@@ -114,6 +117,7 @@ impl<'a> NpmOptions<'a> {
                     }
                 }
                 "--fail-on-findings" => options.fail_on_findings = true,
+                "--check-imports" => options.check_imports = true,
                 "--baseline" => options.baseline = Some(value()?),
                 "--report" => options.report = Some(value()?),
                 "--sarif" => options.sarif = Some(value()?),
@@ -170,6 +174,8 @@ struct Run {
     packages: Vec<Package>,
     locked: Option<BTreeMap<String, Locked>>,
     conclusions: Conclusions,
+    /// Set once the install part is done, if packages are to be loaded too.
+    imports: Option<Imports>,
     downloaded: BTreeSet<String>,
     retry: Option<String>,
 }
@@ -190,9 +196,15 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
     let mut run = Run::default();
     let outcome = investigate(options, &mut run);
     let failed = outcome.as_ref().err().map(|error| format!("{error:#}"));
-    let Run { packages, locked, conclusions, downloaded, retry } = &run;
     // A stopped investigation cannot establish that a previous finding is gone.
-    let comparison = baseline.filter(|_| outcome.is_ok()).map(|b| b.compare(packages, conclusions));
+    let baseline = baseline.filter(|_| outcome.is_ok());
+    let unmatched = baseline.as_ref().is_some_and(|b| b.imports.is_some()) && run.imports.is_none();
+    if let (Some(baseline), Some(imports)) = (&baseline, &mut run.imports) {
+        imports.comparison = Some(baseline.compare_imports(imports));
+    }
+    let Run { packages, locked, conclusions, imports, downloaded, retry } = &run;
+    let imports = imports.as_ref();
+    let comparison = baseline.map(|b| b.compare(packages, conclusions));
     if let Some(json) = options.json {
         let result = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -209,24 +221,30 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
             "processes": conclusions.processes,
             "downloads": downloaded,
             "comparison": comparison,
+            "imports": imports,
         });
         save(json, &result)?;
     }
     if let Some(file) = options.sarif {
         let lock = Path::new(options.folder.unwrap_or(".")).join("package-lock.json");
-        save(file, &sarif(&lock, packages, conclusions, failed.as_deref()))?;
+        save(file, &sarif(&lock, packages, conclusions, failed.as_deref(), imports))?;
     }
     if let Some(file) = options.report {
-        fs::write(file, report(packages, conclusions, failed.as_deref(), downloaded, retry.as_deref(), comparison.as_ref()))
-            .with_context(|| format!("could not write {file}"))?;
+        let page = report(packages, conclusions, failed.as_deref(), downloaded, retry.as_deref(), comparison.as_ref(), imports);
+        fs::write(file, page).with_context(|| format!("could not write {file}"))?;
     }
-    if failed.is_some() || conclusions.is_incomplete() {
+    let import_doubts = imports.is_some_and(|i| i.conclusions.is_incomplete());
+    if failed.is_some() || conclusions.is_incomplete() || import_doubts {
         println!("INCOMPLETE INVESTIGATION");
     }
-    if failed.is_some() && !conclusions.findings.is_empty() {
+    let stopped = if let Some(imports) = imports { &imports.conclusions } else { conclusions };
+    if failed.is_some() && !stopped.findings.is_empty() {
         println!("Secret results may be missing. No conclusion can be drawn from their absence.");
     }
-    if failed.is_none() || !conclusions.findings.is_empty() {
+    if imports.is_some() {
+        println!("WHEN INSTALLED\n");
+    }
+    if failed.is_none() || imports.is_some() || !conclusions.findings.is_empty() {
         print!("{}", render_comparison(packages, conclusions, comparison.as_ref()));
     }
     if !downloaded.is_empty() {
@@ -235,8 +253,20 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
     if let Some(command) = retry {
         println!("{RETRY_WARNING}\n{}", printable(command));
     }
+    if let Some(imports) = imports {
+        print!("\nWHEN IMPORTED\n\n{}", render_imports(imports, failed.is_some()));
+    } else if failed.is_none() {
+        println!("{NOT_IMPORTED} Add --check-imports to check it.");
+    }
+    if unmatched {
+        println!("The baseline has results for imported packages, which this run did not check.");
+    }
     outcome?;
-    let findings = comparison.map_or(!conclusions.findings.is_empty() || conclusions.is_incomplete(), |c| c.fails());
+    let fails = |found: &Conclusions, comparison: Option<&Comparison>| {
+        comparison.map_or(!found.findings.is_empty() || found.is_incomplete(), Comparison::fails)
+    };
+    let findings = fails(conclusions, comparison.as_ref())
+        || imports.is_some_and(|i| fails(&i.conclusions, i.comparison.as_ref()));
     Ok(!options.fail_on_findings || !findings)
 }
 
@@ -255,6 +285,9 @@ fn compare_results(options: &CompareOptions) -> anyhow::Result<bool> {
         save(json, &changes)?;
     }
     print!("{}", render_changes(&changes));
+    if before.imports.is_some() || after.imports.is_some() {
+        println!("What packages do when imported is not compared here.");
+    }
     if changes.stopped() {
         bail!("an investigation did not finish, so this comparison is incomplete");
     }
@@ -274,8 +307,7 @@ fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
     let fetched = Progress::new("Downloading packages without running them").during(|| runner.fetch(folder))?;
     run.packages.clone_from(&fetched.packages);
     explain(&lock, &mut run.packages);
-    let packages = &run.packages;
-    for package in packages.iter().filter(|p| !p.missing_dev_dependencies.is_empty()) {
+    for package in run.packages.iter().filter(|p| !p.missing_dev_dependencies.is_empty()) {
         eprintln!(
             "Warning: {} {} is a git dependency with a prepare script, and its devDependencies ({}) are not installed offline.",
             printable(&package.name),
@@ -283,37 +315,91 @@ fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
             printable(&package.missing_dev_dependencies.join(", ")),
         );
     }
-    if packages.is_empty() {
-        if let Some(log) = options.log {
-            write_runs(Path::new(log), &[])?;
-        }
+    let mut records = Vec::new();
+    let outcome = check_both(options, folder, &runner, &fetched.project(), run, &mut records);
+    if let Some(log) = options.log {
+        write_runs(Path::new(log), &records)?;
+    }
+    outcome
+}
+
+fn check_both(options: &NpmOptions, folder: &Path, runner: &DockerRunner, project: &Project, run: &mut Run, records: &mut Vec<Record>) -> anyhow::Result<()> {
+    let pair = Secrets::pair();
+    if !run.packages.is_empty() {
+        check_install(options, runner, project, &pair, run, records)?;
+    }
+    if options.check_imports {
+        let package_json = fs::read_to_string(folder.join("package.json")).context("could not read package.json")?;
+        let packages = imports::direct(&package_json, run.locked.as_ref());
+        let imports = run.imports.insert(Imports { packages, ..Default::default() });
+        check_imports(options, runner, project, &pair, &run.packages, imports, records).context("while checking what happens on import")?;
+    }
+    Ok(())
+}
+
+fn check_imports(
+    options: &NpmOptions,
+    runner: &DockerRunner,
+    project: &Project,
+    pair: &[Secrets; 2],
+    scripted: &[Package],
+    imports: &mut Imports,
+    records: &mut Vec<Record>,
+) -> anyhow::Result<()> {
+    if imports.packages.is_empty() {
         return Ok(());
     }
+    let noun = if imports.packages.len() == 1 { "dependency" } else { "dependencies" };
+    eprintln!("Loading {} direct {noun} to see what their code does when imported.", imports.packages.len());
+    let progress = Progress::new("Installing once, to load packages from");
+    let all: Factors = scripted.iter().map(|p| Factor::Package(p.location.clone())).collect();
+    let spec = RunSpec { stage: Stage::Baseline, project: project.clone(), enabled: all.clone(), all, secrets: pair[0].clone() };
+    let nothing = BTreeSet::new();
+    let counted = Counted { runner, progress: &progress, wanted: Mutex::default(), supplied: &nothing };
+    let recorder = Recorder::new(&counted);
+    let chosen: &dyn Runner = if options.log.is_some() { &recorder } else { &counted };
+    let outcome = progress.during(|| {
+        let installed = runner.install(&spec)?;
+        // Replays are for the install. Loading gets only the fake internet.
+        runner.forget_downloads()?;
+        imports::check(chosen, &installed.project(), pair, imports)
+    });
+    records.extend(recorder.into_runs());
+    outcome
+}
+
+fn check_install(
+    options: &NpmOptions,
+    runner: &DockerRunner,
+    project: &Project,
+    pair: &[Secrets; 2],
+    run: &mut Run,
+    records: &mut Vec<Record>,
+) -> anyhow::Result<()> {
+    let packages = &run.packages;
     let noun = if packages.len() == 1 { "package runs" } else { "packages run" };
     eprintln!("{} {noun} code during install.", packages.len());
     let mut factors: Factors = packages.iter().map(|p| Factor::Package(p.location.clone())).collect();
     factors.extend(conditions());
-    let pair = Secrets::pair();
-    let project = fetched.project();
     let recording = if options.allow_downloads {
         eprintln!("Each address below was chosen by a package, and will be sent to a real server.");
         let download = |wanted: &BTreeSet<String>| runner.download(wanted, &options.hosts, None);
-        let progress = Progress::new(stage_words(Stage::Download));
+        let progress = Progress::new(stage_words(Stage::Download, false));
         let say = |line: &str| progress.say(&printable(line));
-        Some(progress.during(|| record(&runner, &project, &factors, &pair, &options.hosts, &download, &say))?)
+        Some(progress.during(|| record(runner, project, &factors, pair, &options.hosts, &download, &say))?)
     } else {
         None
     };
     if let Some(recording) = &recording {
         run.downloaded.clone_from(&recording.supplied);
     }
-    let progress = Progress::new(stage_words(Stage::Baseline));
-    let counted = Counted { runner: &runner, progress: &progress, wanted: Mutex::default(), supplied: &run.downloaded };
+    let progress = Progress::new(stage_words(Stage::Baseline, false));
+    let counted = Counted { runner, progress: &progress, wanted: Mutex::default(), supplied: &run.downloaded };
     let recorder = Recorder::new(&counted);
     let chosen: &dyn Runner = if options.log.is_some() { &recorder } else { &counted };
     let outcome = progress.during(|| match &recording {
-        Some(recording) => conclude_replayed(chosen, recording, &project, &factors, &pair, &mut run.conclusions),
-        None => conclude(chosen, &project, &factors, &pair, &mut run.conclusions),
+        Some(recording) => conclude_replayed(chosen, recording, project, &factors, pair, &mut run.conclusions),
+        None => conclude(chosen, project, &factors, pair, &mut run.conclusions),
     });
     let wanted = counted.wanted.lock().unwrap();
     let unfinished = outcome.is_err() || run.conclusions.untested.is_some()
@@ -324,9 +410,7 @@ fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
     if let Some(note) = missing_dev_deps_note(&run.packages) {
         append_untested(&mut run.conclusions.untested, &note);
     }
-    if let Some(log) = options.log {
-        write_runs(Path::new(log), &recorder.into_runs())?;
-    }
+    records.extend(recorder.into_runs());
     outcome
 }
 
@@ -385,6 +469,9 @@ fn retry_command(options: &NpmOptions, wanted: &BTreeSet<String>) -> String {
     if options.fail_on_findings {
         command.push_str(" --fail-on-findings");
     }
+    if options.check_imports {
+        command.push_str(" --check-imports");
+    }
     if options.allow_downloads && options.hosts.is_empty() {
         return command + " --allow-downloads";
     }
@@ -420,9 +507,10 @@ fn plain_host(host: &str) -> bool {
     })
 }
 
-fn stage_words(stage: Stage) -> &'static str {
+fn stage_words(stage: Stage, loading: bool) -> &'static str {
     match stage {
         Stage::Download => "Recording what the install downloads",
+        Stage::Baseline if loading => "Loading the packages",
         Stage::Baseline => "Watching the install",
         Stage::Search => "Looking for causes",
         Stage::Confirm => "Confirming causes",
@@ -441,7 +529,7 @@ struct Counted<'a> {
 
 impl Runner for Counted<'_> {
     fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
-        self.progress.stage(stage_words(spec.stage));
+        self.progress.stage(stage_words(spec.stage, matches!(spec.project, Project::Installed(_))));
         let result = self.runner.run(spec);
         if let Ok(run) = &result && (!run.completed || run.exit_code != Some(0)) {
             let mut wanted = self.wanted.lock().unwrap();
@@ -588,14 +676,14 @@ mod tests {
     #[test]
     fn retry_commands_keep_every_option_and_quote_it() {
         let options = NpmOptions::parse(&[
-            "it's", "--fail-on-findings", "--json", "$(a) b.json", "--sarif", "s.sarif", "--log", "`l`; x", "--baseline", "old.json",
+            "it's", "--fail-on-findings", "--json", "$(a) b.json", "--sarif", "s.sarif", "--log", "`l`; x", "--baseline", "old.json", "--check-imports",
             "--report", "a&b.html", "--allow-downloads-from", "localhost,a.test'; echo bad",
         ]).unwrap();
         let quote = if cfg!(windows) { "''" } else { r"'\''" };
         assert_eq!(
             retry_command(&options, &BTreeSet::from(["b.test".into()])),
             format!("whydunit npm 'it{quote}s' --baseline 'old.json' --report 'a&b.html' --sarif 's.sarif' \
-                     --json '$(a) b.json' --log '`l`; x' --fail-on-findings --allow-downloads-from 'a.test{quote}; echo bad,b.test,localhost'")
+                     --json '$(a) b.json' --log '`l`; x' --fail-on-findings --check-imports --allow-downloads-from 'a.test{quote}; echo bad,b.test,localhost'")
         );
         // PowerShell also ends a quoted value at a curly quote.
         assert_eq!(quoted("a\u{2019}b"), if cfg!(windows) { "'a\u{2019}\u{2019}b'" } else { "'a\u{2019}b'" });

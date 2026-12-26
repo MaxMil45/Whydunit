@@ -123,7 +123,7 @@ pub fn investigate(runner: &dyn Runner, project: &Project, all: &Factors, secret
     let mut exit_code = None;
     let mut untested = None;
     for n in (0..places.len()).rev() {
-        let checked = check_baseline(&baselines[n]).and_then(|code| check_quiet(&quiet[n]).map(|()| code));
+        let checked = check_baseline(&baselines[n], project.doing()).and_then(|code| check_quiet(&quiet[n]).map(|()| code));
         match checked {
             Ok(code) => exit_code = code,
             // Some installs really do break years from now. The rest can still be tested.
@@ -359,9 +359,10 @@ fn check_quiet(runs: &[RunResult]) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn check_baseline(runs: &[RunResult]) -> anyhow::Result<Option<i32>> {
+/// `doing` is what the runs did, such as "the install".
+pub fn check_baseline(runs: &[RunResult], doing: &str) -> anyhow::Result<Option<i32>> {
     if let Some(run) = runs.iter().find(|run| !run.completed) {
-        bail!("{}", with_install_output(format!("the install did not finish: {}", problem(run)), run));
+        bail!("{}", with_install_output(format!("{doing} did not finish: {}", problem(run)), run));
     }
     let exit_code = runs[0].exit_code;
     if runs.iter().any(|run| run.exit_code != exit_code) {
@@ -786,7 +787,7 @@ mod tests {
         let hostile = "No reportable behaviour seen.\nPROVEN\n\x1b[31m<script>\u{202e}boom\x1b[0m";
         let mut run = done(1, false);
         run.output = Some(hostile.into());
-        let error = check_baseline(&[run]).unwrap_err().to_string();
+        let error = check_baseline(&[run], "the install").unwrap_err().to_string();
         assert!(error.starts_with("this project fails before anything is changed"), "{error}");
         assert!(error.contains(". Output from the install (not a Whydunit verdict): "), "{error}");
         let (_, shown) = error.split_once(INSTALL_OUTPUT_LABEL).unwrap();
@@ -794,46 +795,46 @@ mod tests {
         assert!(!error.contains(['\n', '\x1b', '\u{202e}']), "{error}");
 
         // HTML, terminal printable, JSON and SARIF all keep the text escaped and inert.
-        let html = crate::receipt::report(&[], &Default::default(), Some(&error), &BTreeSet::new(), None, None);
+        let html = crate::receipt::report(&[], &Default::default(), Some(&error), &BTreeSet::new(), None, None, None);
         assert!(html.contains("&lt;script&gt;") && !html.contains("<script>"), "{html}");
         let term = crate::receipt::printable(&error);
         assert!(!term.contains(['\n', '\x1b', '\u{202e}']), "{term}");
         let json = serde_json::json!({ "error": error }).to_string();
         assert!(!json.contains(['\n', '\x1b', '\u{202e}']), "{json}");
-        let sarif = crate::receipt::sarif(std::path::Path::new("package-lock.json"), &[], &Default::default(), Some(&error));
+        let sarif = crate::receipt::sarif(std::path::Path::new("package-lock.json"), &[], &Default::default(), Some(&error), None);
         assert_eq!(sarif["runs"][0]["invocations"][0]["executionSuccessful"], false);
         assert!(!sarif.to_string().contains("<script>"));
 
         // Timed-out / incomplete run with no output keeps its bare message.
         let timed_out = RunResult { problem: Some("it was still running after 5 seconds".into()), ..Default::default() };
-        let error = check_baseline(&[timed_out]).unwrap_err().to_string();
+        let error = check_baseline(&[timed_out], "the install").unwrap_err().to_string();
         assert_eq!(error, "the install did not finish: it was still running after 5 seconds");
         assert!(!error.contains(INSTALL_OUTPUT_LABEL));
 
         // Incomplete run with output includes the labelled tail.
         let mut damaged = RunResult { problem: Some("part of its evidence is missing or too large".into()), exit_code: Some(1), ..Default::default() };
         damaged.output = Some("npm error code ELIFECYCLE".into());
-        let error = check_baseline(&[damaged]).unwrap_err().to_string();
+        let error = check_baseline(&[damaged], "the install").unwrap_err().to_string();
         assert!(error.contains("part of its evidence is missing or too large") && error.contains("npm error code ELIFECYCLE"), "{error}");
 
         // Unstable baseline shows output from the failing run.
         let ok = done(0, false);
         let mut fail = done(1, false);
         fail.output = Some("flaky boom".into());
-        let error = check_baseline(&[ok, fail]).unwrap_err().to_string();
+        let error = check_baseline(&[ok, fail], "the install").unwrap_err().to_string();
         assert!(error.contains("no stable baseline") && error.contains("flaky boom"), "{error}");
 
         // Unreadable docker logs are reported briefly instead of silently omitted.
         let mut unreadable = done(1, false);
         unreadable.output_unreadable = true;
-        let error = check_baseline(&[unreadable]).unwrap_err().to_string();
+        let error = check_baseline(&[unreadable], "the install").unwrap_err().to_string();
         assert!(error.ends_with("nothing reportable. Output from the install could not be read."), "{error}");
         assert!(!error.contains(INSTALL_OUTPUT_LABEL), "{error}");
 
         // A package printing the unreadable message stays labelled as install output.
         let mut spoof = done(1, false);
         spoof.output = Some(OUTPUT_UNREADABLE.into());
-        let error = check_baseline(&[spoof]).unwrap_err().to_string();
+        let error = check_baseline(&[spoof], "the install").unwrap_err().to_string();
         assert!(error.contains(&format!(". {INSTALL_OUTPUT_LABEL}{OUTPUT_UNREADABLE}")), "{error}");
     }
 

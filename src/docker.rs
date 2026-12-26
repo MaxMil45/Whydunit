@@ -9,6 +9,7 @@ use crate::{
     policy::normalise,
     progress::Progress,
     strace::parse_traces,
+    verdict::check_baseline,
 };
 use anyhow::{Context, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -260,7 +261,7 @@ impl DockerRunner {
         // The runs use the fake internet, so they must trust its certificates again.
         let trust = "ENV NODE_EXTRA_CA_CERTS=/opt/whydunit/ca/ca.pem";
         self.docker(&["commit", "--change", "LABEL whydunit-project=1", "--change", trust, &container.name, &image])?;
-        Ok(Fetched { runner: self, image, packages })
+        Ok(Fetched { runner: self, image, packages, installed: false })
     }
 
     /// Fetches public files, so that every later run is given the same copy, and asks for
@@ -298,7 +299,29 @@ impl DockerRunner {
         Ok(fs::create_dir(store)?)
     }
 
-    fn run_once(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
+    /// Installs once with everything in `spec`, and keeps the outcome for loading packages from.
+    pub fn install(&self, spec: &RunSpec) -> anyhow::Result<Fetched<'_>> {
+        let image = format!("whydunit-project:{}-installed-{}", std::process::id(), self.next_id.fetch_add(1, Ordering::Relaxed));
+        // Made first, so that the image is removed even if a later step fails.
+        let installed = Fetched { runner: self, image, packages: Vec::new(), installed: true };
+        let result = self.attempt(spec, Some(&installed.image))?;
+        check_baseline(&[result], spec.project.doing())?;
+        Ok(installed)
+    }
+
+    fn attempt(&self, spec: &RunSpec, keep: Option<&str>) -> anyhow::Result<RunResult> {
+        let mut attempt = 1;
+        loop {
+            check_not_stopped()?;
+            match self.run_once(spec, keep) {
+                Err(_) if attempt < ATTEMPTS && !STOPPED.load(Ordering::Relaxed) => attempt += 1,
+                result => return result,
+            }
+        }
+    }
+
+    /// A run that ends well is kept as an image with the name in `keep`.
+    fn run_once(&self, spec: &RunSpec, keep: Option<&str>) -> anyhow::Result<RunResult> {
         let resolv = format!("{}:/etc/resolv.conf:ro", path(&self.settings.path().join("resolv.conf"))?);
         let downloads = format!("{}:/downloads:ro", path(&self.settings.path().join(DOWNLOADS))?);
         let options = [
@@ -326,7 +349,7 @@ impl DockerRunner {
         options.extend(TRACER_POWERS.iter().flat_map(|power| ["--cap-add", power]));
         let image = match &spec.project {
             Project::Folder(_) => image::tag(),
-            Project::Image(name) => name,
+            Project::Image(name) | Project::Installed(name) => name,
         };
         let target = self.create(image, "target", &options, "/opt/whydunit/entry.js", self.timeout)?;
         let folder = tempfile::tempdir()?;
@@ -355,6 +378,8 @@ impl DockerRunner {
                 Ok(text) => result.output = text,
                 Err(()) => result.output_unreadable = true,
             }
+        } else if let Some(image) = keep.filter(|_| result.completed) {
+            self.docker(&["commit", "--change", "LABEL whydunit-project=1", &target.name, image])?;
         }
         Ok(result)
     }
@@ -394,16 +419,17 @@ pub struct Package {
     pub chain: Option<crate::lockfile::Chain>,
 }
 
-/// A downloaded project, kept as an image until this is dropped.
+/// A downloaded or installed project, kept as an image until this is dropped.
 pub struct Fetched<'a> {
     runner: &'a DockerRunner,
     image: String,
     pub packages: Vec<Package>,
+    installed: bool,
 }
 
 impl Fetched<'_> {
     pub fn project(&self) -> Project {
-        Project::Image(self.image.clone())
+        if self.installed { Project::Installed(self.image.clone()) } else { Project::Image(self.image.clone()) }
     }
 }
 
@@ -481,14 +507,7 @@ impl Drop for Container<'_> {
 
 impl Runner for DockerRunner {
     fn run(&self, spec: &RunSpec) -> anyhow::Result<RunResult> {
-        let mut attempt = 1;
-        loop {
-            check_not_stopped()?;
-            match self.run_once(spec) {
-                Err(_) if attempt < ATTEMPTS && !STOPPED.load(Ordering::Relaxed) => attempt += 1,
-                result => return result,
-            }
-        }
+        self.attempt(spec, None)
     }
 }
 
@@ -514,6 +533,7 @@ fn run_config(spec: &RunSpec) -> serde_json::Value {
     let files: BTreeMap<_, _> = spec.secrets.files().into_iter().map(|(file, text)| (rename_home(file, "node", user), text)).collect();
     serde_json::json!({
         "user": user,
+        "load": matches!(spec.project, Project::Installed(_)),
         "later": spec.enabled.contains(&Factor::Later),
         "packages": locations(&mut spec.all.iter()),
         "disabled": locations(&mut spec.all.difference(&spec.enabled)),
@@ -825,6 +845,7 @@ fn collect(output: &Path, events: Vec<SinkEvent>, user: &str) -> anyhow::Result<
     let mut traces = BTreeMap::new();
     let mut changes: Option<Changes> = None;
     let mut intact = true;
+    let mut loading = false;
     for entry in fs::read_dir(output)? {
         let entry = entry?;
         let about = fs::symlink_metadata(entry.path())?;
@@ -839,6 +860,12 @@ fn collect(output: &Path, events: Vec<SinkEvent>, user: &str) -> anyhow::Result<
         } else if name == "changes.json" {
             let text = String::from_utf8_lossy(&fs::read(entry.path())?).into_owned();
             changes = serde_json::from_str(&rename_home(&text, "node", user)).ok();
+        } else if name == "loads.json" {
+            loading = true;
+            match serde_json::from_slice(&fs::read(entry.path())?) {
+                Ok(not_loaded) => result.not_loaded = not_loaded,
+                Err(_) => intact = false,
+            }
         } else if let Some(pid) = name.strip_prefix("trace.").and_then(|pid| pid.parse().ok()) {
             let text = String::from_utf8_lossy(&fs::read(entry.path())?).into_owned();
             traces.insert(pid, rename_home(&text, "node", user).into_owned());
@@ -847,7 +874,7 @@ fn collect(output: &Path, events: Vec<SinkEvent>, user: &str) -> anyhow::Result<
         }
     }
 
-    let trace = parse_traces(&traces, "/work");
+    let trace = parse_traces(&traces, "/work", loading);
     let every_port = events.iter().any(|event| matches!(event, SinkEvent::Ready { every_port: true }));
     result.uncaptured = trace.uncaptured || (trace.other_port && !every_port);
     result.behaviours = trace.behaviours.into_iter().map(normalise).collect();
