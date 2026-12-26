@@ -432,7 +432,7 @@ fn a_failing_install_shows_npm_error() {
     let output = result.output.as_deref().expect("failing install should keep output");
     assert!(output.contains("missing native tool: fake-cmake!"), "{output}");
     assert!(!output.contains(['\x1b', '\u{202e}']), "{output}");
-    let error = whydunit::verdict::check_baseline(&[result]).unwrap_err().to_string();
+    let error = whydunit::verdict::check_baseline(&[result], "the install").unwrap_err().to_string();
     assert!(error.contains(whydunit::verdict::INSTALL_OUTPUT_LABEL), "{error}");
     assert!(error.contains("missing native tool: fake-cmake!"), "{error}");
     println!("{error}");

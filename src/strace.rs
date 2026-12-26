@@ -43,11 +43,12 @@ struct Process {
     owner: Owner,
 }
 
-/// Reads one trace per process. `start` is the folder the first process began in.
+/// Reads one trace per process. `start` is the folder that processes nothing started began
+/// in. The first of them is npm, unless packages were loaded instead of installed.
 ///
 /// Calls are replayed in the order they happened, because one thread can change the
 /// folder that a call in another thread is relative to.
-pub fn parse_traces(files: &BTreeMap<u32, String>, start: &str) -> Trace {
+pub fn parse_traces(files: &BTreeMap<u32, String>, start: &str, loading: bool) -> Trace {
     let mut trace = Trace::default();
     let mut calls = Vec::new();
     for (pid, text) in files {
@@ -74,7 +75,13 @@ pub fn parse_traces(files: &BTreeMap<u32, String>, start: &str) -> Trace {
     let mut processes = BTreeMap::new();
     // The install itself is the first process that nothing in the trace started.
     let began = |text: &String| text.lines().next().map_or(0, |line| timestamp(line).0);
-    if let Some((pid, _)) = files.iter().filter(|(pid, _)| !children.contains(pid)).min_by_key(|(_, text)| began(text)) {
+    let unstarted = files.iter().filter(|(pid, _)| !children.contains(pid));
+    if loading {
+        for (pid, _) in unstarted {
+            folders.push(folders[0].clone());
+            processes.insert(*pid, Process { folder: folders.len() - 1, owner: Owner::Unknown });
+        }
+    } else if let Some((pid, _)) = unstarted.min_by_key(|(_, text)| began(text)) {
         processes.insert(*pid, Process { folder: 0, owner: Owner::Npm });
     }
     let modules = format!("{start}/node_modules/");
@@ -522,7 +529,7 @@ mod tests {
     }
 
     fn trace(files: &[(u32, &str)]) -> Trace {
-        parse_traces(&files.iter().map(|(pid, text)| (*pid, (*text).to_owned())).collect(), "/work")
+        parse_traces(&files.iter().map(|(pid, text)| (*pid, (*text).to_owned())).collect(), "/work", false)
     }
 
     #[test]

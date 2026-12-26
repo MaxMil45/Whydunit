@@ -48,6 +48,18 @@ pub enum Project {
     Folder(PathBuf),
     /// A Docker image that already holds the fetched project.
     Image(String),
+    /// A Docker image where the install is done, so its packages are loaded instead.
+    Installed(String),
+}
+
+impl Project {
+    /// What each experiment on it does, for messages.
+    pub fn doing(&self) -> &'static str {
+        match self {
+            Self::Installed(_) => "loading the packages",
+            _ => "the install",
+        }
+    }
 }
 
 /// What an experiment was for, so that a saved log can be followed.
@@ -96,6 +108,9 @@ pub struct RunResult {
     /// Hosts that were sent a request and gave only a stand-in reply.
     #[serde(default)]
     pub unanswered: BTreeSet<String>,
+    /// Packages that did not load normally, and why, when they were loaded.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub not_loaded: BTreeMap<String, String>,
 }
 
 pub trait Runner: Sync {

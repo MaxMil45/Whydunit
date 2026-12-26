@@ -3,8 +3,8 @@
 **Other tools show what your software did. Whydunit proves what made it do it.**
 
 **[Watch the demo](https://maxmil45.github.io/Whydunit/)**: 40 packages narrow to the one that sent a secret away.
-Whydunit only sees what happens during the install. It does not see what a package does later, when
-your code runs it.
+Whydunit watches the install. With `--check-imports` it also watches what each direct dependency does
+when it is loaded. It does not see what a package does later, when your code calls it.
 
 Some npm packages run code on your computer when you install them. Whydunit reinstalls your
 project many times in sealed containers, switching packages on and off, until it can show which
@@ -54,6 +54,7 @@ container. Your source code, `.env` and `.npmrc` are not.
 |---|---|
 | `--allow-downloads` | Records the public files an install asks for, then replays them offline |
 | `--allow-downloads-from <hosts>` | The same, but only from these hosts, such as `github.com,cdn.example.com` |
+| `--check-imports` | Also loads each direct dependency after the install and watches its code. [Off by default](docs/import-check.md), as it adds at least 15 runs |
 | `--baseline <file>` | Compares this run with an accepted JSON result |
 | `--fail-on-findings` | Exits with 1 for findings, untested cases or doubts, only new ones with a baseline |
 | `--report <file.html>` | Saves a self-contained report you can share or print |
@@ -265,8 +266,9 @@ It names who did it, and does not cut false alarms. Eleven installs failed witho
   code that needs a mix that was not tried, such as `CI` set and a later date.
   [What else is missed](docs/date-and-username.md#what-is-still-missed).
 - Code can detect that it is being watched and behave itself.
-- Only the install scripts of dependencies are run. The project's own scripts, and code that runs when
-  a package is imported, are not.
+- The project's own scripts are not run. Code that runs when a package is imported is checked only with
+  `--check-imports`, and only for the main file of each direct dependency.
+  [What is still missed](docs/import-check.md#what-is-still-missed).
 - A git dependency's `prepare` script runs offline without its own `devDependencies`. If any are missing, a failing `prepare` script does not stop the check, and the result is marked incomplete so it never looks clean. [What was tested](docs/prepare-scripts.md).
 - "Only together" can mean that one package reacts to another, not that both are at fault. Check what
   each one does.

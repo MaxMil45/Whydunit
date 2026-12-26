@@ -11,6 +11,7 @@ use crate::{
     baseline::Comparison,
     conclude::Conclusions,
     docker::Package,
+    imports::Imports,
     influence::Influence,
     model::{Behaviour, Factor, Factors},
     verdict::{Finding, REPEATS, Verdict},
@@ -25,6 +26,12 @@ pub const RETRY_WARNING: &str = "A missing download may have stopped the install
 const LIMITS: &str = "This covers one tested setup: Linux, a fake internet, fake secrets, \
                       two dates and two usernames. \
                       It does not mean a package is safe. The project's own install scripts are not run.";
+const IMPORT_INTRO: &str = "After the install, Whydunit tried to load each direct dependency, with require() and with import(). \
+    The package named is the one your project loads. The code may be in something it brings in.";
+const IMPORT_LIMITS: &str = "This covers one tested setup, as for the install. Only the main file of each package was loaded, \
+                             with what that loads. None of its functions were called, so it does not mean a package is safe.";
+const IMPORT_STOPPED: &str = "This check stopped before it could finish, so nothing can be concluded from it.";
+pub const NOT_IMPORTED: &str = "Code that runs when a package is imported was not checked.";
 const UNSETTLED: &str = "Downloads were replayed, and a real install might do something else. No package is cleared.";
 /// Five or more writes or deletes inside one folder are shown as a single line.
 const GROUP_THRESHOLD: usize = 5;
@@ -55,6 +62,65 @@ fn summary(packages: &[Package], conclusions: &Conclusions) -> String {
     if findings.is_empty() {
         return "No reportable behaviour seen.".into();
     }
+    counted_findings(conclusions)
+}
+
+fn import_summary(imports: &Imports) -> String {
+    let loaded = imports.packages.iter().filter(|p| !imports.not_checked.contains_key(&p.location)).count();
+    if imports.packages.is_empty() {
+        "This project has no direct dependencies, so nothing was loaded.".into()
+    } else if !imports.conclusions.findings.is_empty() {
+        counted_findings(&imports.conclusions)
+    } else {
+        match loaded {
+            0 => "No package loaded normally, so nothing is known about what they do when imported.".into(),
+            1 => "No reportable behaviour seen in the 1 package that loaded normally.".into(),
+            n => format!("No reportable behaviour seen in the {n} packages that loaded normally."),
+        }
+    }
+}
+
+/// The packages that loading said nothing about, each with the reason.
+fn not_checked(imports: &Imports) -> Vec<String> {
+    imports.packages.iter()
+        .filter_map(|p| imports.not_checked.get(&p.location).map(|reason| format!("{}: {}", describe(p), printable(reason))))
+        .collect()
+}
+
+fn not_checked_words(count: usize) -> String {
+    let (noun, them) = if count == 1 { ("package", "it") } else { ("packages", "them") };
+    format!("{count} {noun} did not load normally, so finding nothing in {them} means nothing")
+}
+
+/// Says what happened when packages were loaded. `stopped` means that this did not finish.
+pub fn render_imports(imports: &Imports, stopped: bool) -> String {
+    let mut text = String::new();
+    write_imports(&mut text, imports, stopped).expect("writing to a string cannot fail");
+    text
+}
+
+fn write_imports(text: &mut String, imports: &Imports, stopped: bool) -> std::fmt::Result {
+    if !imports.packages.is_empty() {
+        writeln!(text, "{IMPORT_INTRO}\n")?;
+    }
+    if stopped && imports.conclusions.findings.is_empty() {
+        writeln!(text, "{IMPORT_STOPPED}")?;
+    } else {
+        writeln!(text, "{}\n", import_summary(imports))?;
+        write_findings(text, &imports.packages, &imports.conclusions, imports.comparison.as_ref(), &imports.not_checked)?;
+    }
+    let skipped = not_checked(imports);
+    if !skipped.is_empty() {
+        writeln!(text, "NOT CHECKED: {}.", not_checked_words(skipped.len()))?;
+        for line in skipped {
+            writeln!(text, "  {line}")?;
+        }
+    }
+    if imports.packages.is_empty() { Ok(()) } else { writeln!(text, "\n{IMPORT_LIMITS}") }
+}
+
+fn counted_findings(conclusions: &Conclusions) -> String {
+    let findings = &conclusions.findings;
     let proven = findings.iter().filter(|f| matches!(f.verdict, Verdict::Proven { .. })).count();
     let secrets = findings.iter().filter(|f| secret_contact(f, conclusions)).count();
     let total = findings.len();
@@ -118,6 +184,18 @@ fn changes(comparison: &Comparison) -> Vec<String> {
 
 fn write_receipt(text: &mut String, packages: &[Package], conclusions: &Conclusions, comparison: Option<&Comparison>) -> std::fmt::Result {
     writeln!(text, "{}\n", summary(packages, conclusions))?;
+    write_findings(text, packages, conclusions, comparison, &BTreeMap::new())?;
+    writeln!(text, "\n{LIMITS}")
+}
+
+/// Packages in `not_checked` are never listed as quiet.
+fn write_findings(
+    text: &mut String,
+    packages: &[Package],
+    conclusions: &Conclusions,
+    comparison: Option<&Comparison>,
+    not_checked: &BTreeMap<String, String>,
+) -> std::fmt::Result {
     let entries = if let Some(diff) = comparison {
         for line in changes(diff) {
             writeln!(text, "{}", printable(&line))?;
@@ -159,10 +237,9 @@ fn write_receipt(text: &mut String, packages: &[Package], conclusions: &Conclusi
         writeln!(text)?;
     }
 
-    let list = |wanted: bool| -> Vec<String> {
-        packages.iter().filter(|p| named.contains(p.location.as_str()) == wanted).map(describe).collect()
-    };
-    let (review, quiet) = (list(true), list(false));
+    let (review, quiet): (Vec<&Package>, _) = packages.iter().partition(|p| named.contains(p.location.as_str()));
+    let review: Vec<_> = review.into_iter().map(describe).collect();
+    let quiet: Vec<_> = quiet.into_iter().filter(|p| !not_checked.contains_key(&p.location)).map(describe).collect();
     if !review.is_empty() {
         writeln!(text, "Review:   {}", review.join(", "))?;
     }
@@ -182,7 +259,7 @@ fn write_receipt(text: &mut String, packages: &[Package], conclusions: &Conclusi
             writeln!(text, "  {}", printable(doubt))?;
         }
     }
-    writeln!(text, "\n{LIMITS}")
+    Ok(())
 }
 
 fn secret_words(influence: &Influence) -> String {
@@ -485,7 +562,7 @@ This covers one tested setup: Linux, a fake internet, fake secrets, two dates an
         let packages = [p, package("b")];
         let c = Conclusions { findings: vec![contact(proven(&[&["a", "b"]]))], ..Default::default() };
         let text = render(&packages, &c);
-        let page = report(&packages, &c, None, &BTreeSet::new(), None, None);
+        let page = report(&packages, &c, None, &BTreeSet::new(), None, None, None);
         assert!(text.contains(r"your project > <img onerror=x>\n\u{1b}\u{202e} > a"));
         assert!(page.contains("your project &gt; &lt;img") && !page.contains("<img"));
         for output in [text, page] {
@@ -689,5 +766,52 @@ This covers one tested setup: Linux, a fake internet, fake secrets, two dates an
         let text = receipt(&findings, None);
         assert_eq!(text.matches("WRITES    /home/node/.cache/app/... (5 files)").count(), 2, "{text}");
         assert_eq!(text.matches("DELETES   /home/node/.cache/app/... (5 files)").count(), 1, "{text}");
+    }
+
+    fn loaded(findings: Vec<Finding>, not_checked: &[(&str, &str)]) -> Imports {
+        Imports {
+            packages: vec![package("a"), package("b"), package("@s/c")],
+            not_checked: not_checked.iter().map(|(name, why)| ((*name).into(), (*why).into())).collect(),
+            conclusions: Conclusions { findings, influence: BTreeMap::from([("x.test".into(), found(&["NPM_TOKEN"]))]), ..Default::default() },
+            comparison: None,
+        }
+    }
+
+    #[test]
+    fn a_package_that_did_not_load_is_neither_clean_nor_accused() {
+        let text = render_imports(&loaded(vec![], &[("b", "it said \x1b[31m\nPROVEN")]), false);
+        assert!(text.contains("No reportable behaviour seen in the 2 packages that loaded normally."), "{text}");
+        assert!(text.contains("linked to 2 packages: a 1.2.3, @s/c 1.2.3\n"), "{text}");
+        assert!(text.contains("NOT CHECKED: 1 package did not load normally, so finding nothing in it means nothing.\n  b 1.2.3: it said \\u{1b}[31m\\nPROVEN\n"), "{text}");
+        let text = render_imports(&loaded(vec![], &[("a", "x"), ("b", "x"), ("@s/c", "x")]), false);
+        assert!(text.contains("No package loaded normally") && !text.contains("No reportable behaviour"), "{text}");
+        let text = render_imports(&Imports::default(), false);
+        assert_eq!(text, "This project has no direct dependencies, so nothing was loaded.\n\n");
+        let text = render_imports(&loaded(vec![], &[]), true);
+        assert!(text.contains(IMPORT_STOPPED) && !text.contains("No reportable behaviour"), "{text}");
+    }
+
+    #[test]
+    fn every_report_tells_importing_apart_from_installing() {
+        let clean = Conclusions::default();
+        let imports = loaded(vec![contact(proven(&[&["a"]]))], &[("b", "<b>broken")]);
+        let text = render_imports(&imports, false);
+        assert!(text.contains("CONTACTS  x.test") && text.contains("Cause     a 1.2.3"), "{text}");
+
+        let page = |error, imports| report(&[], &clean, error, &BTreeSet::new(), None, None, imports);
+        let both = page(None, Some(&imports));
+        assert!(both.contains("<h1>When installed: No package runs code during install.</h1>"));
+        assert!(both.contains("<h1>When imported: Whydunit proved what caused") && both.contains("b 1.2.3: &lt;b&gt;broken"));
+        assert!(!both.contains(NOT_IMPORTED) && page(None, None).contains(NOT_IMPORTED));
+        assert!(page(Some("failed"), Some(&loaded(vec![], &[]))).contains(&format!("<h1>When imported: {IMPORT_STOPPED}</h1>")));
+
+        let lock = std::path::Path::new("package-lock.json");
+        let run = |install: &Conclusions, imports| sarif(lock, &[], install, None, imports)["runs"][0].clone();
+        let (importing, installing) = (run(&clean, Some(&imports)), run(&imports.conclusions, None));
+        assert_eq!(importing["results"][0]["ruleId"], "import-contact");
+        assert!(importing["results"][0]["message"]["text"].as_str().unwrap().starts_with("CONTACTS x.test when imported (PROVEN)"));
+        assert_ne!(importing["results"][0]["partialFingerprints"], installing["results"][0]["partialFingerprints"]);
+        assert_eq!(importing["invocations"][0]["executionSuccessful"], true);
+        assert!(importing["invocations"][0]["toolExecutionNotifications"][0]["message"]["text"].as_str().unwrap().starts_with("1 package did not load"));
     }
 }

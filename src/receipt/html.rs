@@ -6,23 +6,7 @@ fn escape(value: &str) -> String {
         .replace('"', "&quot;").replace('\'', "&#39;")
 }
 
-pub fn report(
-    packages: &[Package],
-    conclusions: &Conclusions,
-    error: Option<&str>,
-    downloads: &BTreeSet<String>,
-    retry: Option<&str>,
-    comparison: Option<&Comparison>,
-) -> String {
-    let mut page = String::from(include_str!("header.html"));
-    if error.is_some() || conclusions.is_incomplete() {
-        page.push_str("<strong class=\"alert\">INCOMPLETE INVESTIGATION</strong>");
-    }
-    if error.is_some() && conclusions.findings.is_empty() {
-        page.push_str("<h1>The investigation stopped before it could establish a cause.</h1>");
-    } else {
-        write!(page, "<h1>{}</h1>", summary(packages, conclusions)).unwrap();
-    }
+fn since_baseline(page: &mut String, comparison: Option<&Comparison>) {
     if let Some(diff) = comparison {
         page.push_str("<h2>Since the baseline</h2><ul>");
         for line in changes(diff) {
@@ -30,6 +14,9 @@ pub fn report(
         }
         page.push_str("</ul>");
     }
+}
+
+fn articles(page: &mut String, packages: &[Package], conclusions: &Conclusions, comparison: Option<&Comparison>) {
     let mut previous = None;
     for finding in ordered(conclusions) {
         let proven = matches!(finding.verdict, Verdict::Proven { .. });
@@ -58,6 +45,55 @@ pub fn report(
         }
         page.push_str("</dl></article>");
     }
+}
+
+fn import_section(page: &mut String, imports: &Imports, stopped: bool) {
+    let found = &imports.conclusions;
+    let summary = if stopped && found.findings.is_empty() { IMPORT_STOPPED.into() } else { import_summary(imports) };
+    write!(page, "<h1>When imported: {summary}</h1>").unwrap();
+    if imports.packages.is_empty() {
+        return;
+    }
+    write!(page, "<p>{IMPORT_INTRO}</p>").unwrap();
+    since_baseline(page, imports.comparison.as_ref());
+    articles(page, &imports.packages, found, imports.comparison.as_ref());
+    if let Some(reason) = &found.untested {
+        write!(page, "<h2>Not tested on import</h2><p>{}</p>", escape(reason)).unwrap();
+    }
+    let skipped = not_checked(imports);
+    if !skipped.is_empty() {
+        write!(page, "<h2>Not checked on import</h2><p>{}.</p><ul>", not_checked_words(skipped.len())).unwrap();
+        for line in skipped {
+            write!(page, "<li><bdi>{}</bdi></li>", escape(&line)).unwrap();
+        }
+        page.push_str("</ul>");
+    }
+    write!(page, "<p>{IMPORT_LIMITS}</p>").unwrap();
+}
+
+/// With `imports`, the install was finished, and an `error` is from loading packages.
+pub fn report(
+    packages: &[Package],
+    conclusions: &Conclusions,
+    error: Option<&str>,
+    downloads: &BTreeSet<String>,
+    retry: Option<&str>,
+    comparison: Option<&Comparison>,
+    imports: Option<&Imports>,
+) -> String {
+    let mut page = String::from(include_str!("header.html"));
+    if error.is_some() || conclusions.is_incomplete() || imports.is_some_and(|i| i.conclusions.is_incomplete()) {
+        page.push_str("<strong class=\"alert\">INCOMPLETE INVESTIGATION</strong>");
+    }
+    if imports.is_some() {
+        write!(page, "<h1>When installed: {}</h1>", summary(packages, conclusions)).unwrap();
+    } else if error.is_some() && conclusions.findings.is_empty() {
+        page.push_str("<h1>The investigation stopped before it could establish a cause.</h1>");
+    } else {
+        write!(page, "<h1>{}</h1>", summary(packages, conclusions)).unwrap();
+    }
+    since_baseline(&mut page, comparison);
+    articles(&mut page, packages, conclusions, comparison);
     if let Some(message) = error {
         write!(page, "<h2>Where the investigation stopped</h2><p>{}</p>", escape(message)).unwrap();
     }
@@ -81,6 +117,10 @@ pub fn report(
             write!(page, "<li><bdi>{}</bdi></li>", escape(url)).unwrap();
         }
         page.push_str("</ul>");
+    }
+    match imports {
+        Some(imports) => import_section(&mut page, imports, error.is_some()),
+        None => write!(page, "<p>{NOT_IMPORTED}</p>").unwrap(),
     }
     write!(page, "<footer><h2>Limits</h2><p>{LIMITS}</p></footer></main></body></html>").unwrap();
     page
@@ -106,7 +146,7 @@ mod tests {
             ..Default::default()
         };
         let downloads = BTreeSet::from([format!("https://x.test/{attack}")]);
-        let page = report(&packages, &conclusions, Some(attack), &downloads, Some(attack), None);
+        let page = report(&packages, &conclusions, Some(attack), &downloads, Some(attack), None, None);
         assert!(page.contains("INCOMPLETE INVESTIGATION"));
         assert!(page.contains("Unavailable for &lt;script&gt;"));
         assert_eq!(page.matches(r"&lt;script&gt;&quot;&amp;&#39;\u{1b}\n\u{202e}\u{2066}").count(), 11);
@@ -127,7 +167,7 @@ mod tests {
         conclusions.findings[0].verdict = Verdict::Intermittent { seen: 2 };
         conclusions.influence.insert("secret.test".into(), Influence::Influences { found: BTreeSet::new() });
         let packages = [Package { name: "p".into(), location: "p".into(), version: "1".into(), scripts: None, missing_dev_dependencies: Vec::new(), chain: None }];
-        let page = report(&packages, &conclusions, None, &BTreeSet::new(), None, None);
+        let page = report(&packages, &conclusions, None, &BTreeSet::new(), None, None, None);
         assert_eq!(page.matches("<article").count(), 5);
         for text in [page, render(&packages, &conclusions)] {
             let order = ["secret.test", "other.test", "/credentials", "/file", "without a proven cause", "unknown.test"];
@@ -145,7 +185,7 @@ mod tests {
         let diff = accepted.compare(&packages, &conclusions);
         assert!(diff.fails());
         for diff in [None, Some(&diff)] {
-            let page = report(&packages, &conclusions, None, &BTreeSet::new(), None, diff);
+            let page = report(&packages, &conclusions, None, &BTreeSet::new(), None, diff, None);
             for text in [page, render_comparison(&packages, &conclusions, diff)] {
                 let start = if text.contains("<html") { "<h2>fake secrets affected" } else { "\nfake secrets affected" };
                 let order = [start, "secret.test", "unknown.test", "proven causes", "other.test", "/credentials", "/file"];
@@ -154,7 +194,7 @@ mod tests {
                 assert!(text.contains("1 behaviour has no proven cause") || text.contains("<html"), "{text}");
             }
         }
-        let results = sarif(std::path::Path::new("package-lock.json"), &packages, &conclusions, None);
+        let results = sarif(std::path::Path::new("package-lock.json"), &packages, &conclusions, None, None);
         let results = results["runs"][0]["results"].as_array().unwrap();
         let levels: Vec<_> = results.iter().map(|r| r["level"].as_str().unwrap()).collect();
         assert_eq!(levels, ["error", "error", "warning", "warning", "note"]);
