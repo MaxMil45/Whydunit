@@ -1,0 +1,19 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "opt.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "opt-helper"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "opt.test": "TokenFound"
+  }
+}

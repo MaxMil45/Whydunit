@@ -62,7 +62,7 @@ pub fn report(
         write!(page, "<h2>Where the investigation stopped</h2><p>{}</p>", escape(message)).unwrap();
     }
     if let Some(reason) = &conclusions.untested {
-        write!(page, "<h2>Not tested</h2><p>Another date and username. {}</p>", escape(reason)).unwrap();
+        write!(page, "<h2>Not tested</h2><p>{}</p>", escape(reason)).unwrap();
     }
     if !conclusions.unsettled.is_empty() {
         write!(page, "<h2>Unresolved</h2><p>{UNSETTLED}</p><ul>").unwrap();
@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn untrusted_text_stays_visible_and_inert() {
         let attack = "<script>\"&'\u{1b}\n\u{202e}\u{2066}";
-        let packages = [Package { name: attack.into(), location: attack.into(), version: attack.into(), scripts: None, chain: None }];
+        let packages = [Package { name: attack.into(), location: attack.into(), version: attack.into(), scripts: None, missing_dev_dependencies: Vec::new(), chain: None }];
         let conclusions = Conclusions {
             findings: vec![Finding {
                 behaviour: Behaviour::Connect(attack.into()),
@@ -126,7 +126,7 @@ mod tests {
         }
         conclusions.findings[0].verdict = Verdict::Intermittent { seen: 2 };
         conclusions.influence.insert("secret.test".into(), Influence::Influences { found: BTreeSet::new() });
-        let packages = [Package { name: "p".into(), location: "p".into(), version: "1".into(), scripts: None, chain: None }];
+        let packages = [Package { name: "p".into(), location: "p".into(), version: "1".into(), scripts: None, missing_dev_dependencies: Vec::new(), chain: None }];
         let page = report(&packages, &conclusions, None, &BTreeSet::new(), None, None);
         assert_eq!(page.matches("<article").count(), 5);
         for text in [page, render(&packages, &conclusions)] {

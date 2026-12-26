@@ -1,0 +1,19 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "git.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "git-helper"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "git.test": "TokenFound"
+  }
+}

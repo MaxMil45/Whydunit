@@ -23,7 +23,7 @@ pub struct Conclusions {
     pub influence: BTreeMap<String, Influence>,
     /// The same for each cause on its own, where a host has several.
     pub by_cause: BTreeMap<String, Vec<CauseInfluence>>,
-    /// Why the clock and username could not be changed, if they could not.
+    /// What could not be tested, and why: another clock and username, or a git package without its build tools.
     #[serde(deserialize_with = "Option::deserialize")]
     pub untested: Option<String>,
     /// Where no secret could be recognised in what was sent but it still changed: the

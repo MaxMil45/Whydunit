@@ -116,13 +116,16 @@ pub fn score(expected: &Expected, Conclusions { findings, influence, by_cause, u
 
 /// Every package in the project that runs code when installed.
 pub fn scripted_packages(tree: &Path) -> anyhow::Result<Factors> {
+    let git = fs::read_to_string(tree.join("package-lock.json"))
+        .map(|text| crate::lockfile::git_locations(&text))
+        .unwrap_or_default();
     let mut found = Factors::new();
-    scan(&tree.join("node_modules"), "", &mut found)?;
+    scan(&tree.join("node_modules"), "", &git, &mut found)?;
     Ok(found)
 }
 
 /// `prefix` is the install path of `modules` below the top `node_modules`.
-fn scan(modules: &Path, prefix: &str, found: &mut Factors) -> anyhow::Result<()> {
+fn scan(modules: &Path, prefix: &str, git: &BTreeSet<String>, found: &mut Factors) -> anyhow::Result<()> {
     if !modules.is_dir() {
         return Ok(());
     }
@@ -132,7 +135,7 @@ fn scan(modules: &Path, prefix: &str, found: &mut Factors) -> anyhow::Result<()>
         let name = entry.file_name().into_string().ok().context("a package folder name is not valid text")?;
         let location = format!("{prefix}{name}");
         if name.starts_with('@') {
-            scan(&folder, &format!("{location}/"), found)?;
+            scan(&folder, &format!("{location}/"), git, found)?;
             continue;
         }
         let manifest = folder.join("package.json");
@@ -141,13 +144,17 @@ fn scan(modules: &Path, prefix: &str, found: &mut Factors) -> anyhow::Result<()>
                 .with_context(|| format!("unreadable {}", manifest.display()))?;
             let runs_on_install =
                 ["preinstall", "install", "postinstall"].iter().any(|name| package["scripts"][name].is_string());
+            let runs_prepare = git.contains(&location)
+                && ["preprepare", "prepare", "postprepare"]
+                    .iter()
+                    .any(|name| package["scripts"][name].as_str().is_some_and(|s| !s.is_empty()));
             // npm builds any package with a binding.gyp, which can run commands too.
             let builds = package["gypfile"] != false && folder.join("binding.gyp").is_file();
-            if runs_on_install || builds {
+            if runs_on_install || runs_prepare || builds {
                 found.insert(Factor::Package(location.clone()));
             }
         }
-        scan(&folder.join("node_modules"), &format!("{location}/node_modules/"), found)?;
+        scan(&folder.join("node_modules"), &format!("{location}/node_modules/"), git, found)?;
     }
     Ok(())
 }
@@ -168,8 +175,8 @@ pub struct Outcome {
 /// Fetches addresses from the planted servers given.
 pub type Download<'a> = dyn Fn(&BTreeSet<String>, &serde_json::Value) -> anyhow::Result<Downloaded> + 'a;
 
-const PLANTED: usize = 58;
-const CLEAN: usize = 6;
+const PLANTED: usize = 63;
+const CLEAN: usize = 7;
 
 /// Every answer must be right, nobody wrongly accused, and every investigation finished.
 /// The planted behaviour is the same in every run, so there is no excuse for a miss.
@@ -397,6 +404,33 @@ mod tests {
             scripted_packages(folder.path()).unwrap(),
             set(&["a", "a/node_modules/deep", "@scope/b", "liar", "native"]),
         );
+    }
+
+    #[test]
+    fn finds_prepare_scripts_only_for_git_dependencies() {
+        let folder = tempfile::tempdir().unwrap();
+        let lock = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": {},
+                "node_modules/git-prep": {"version": "1.0.0", "resolved": "git+file:///tmp/g.git#111"},
+                "node_modules/git-plain": {"version": "1.0.0", "resolved": "git+file:///tmp/p.git#222"},
+                "node_modules/parent/node_modules/nested-git": {"version": "1.0.0", "resolved": "git+file:///tmp/n.git#333"},
+                "node_modules/reg-prep": {"version": "1.0.0", "resolved": "https://registry.npmjs.org/r/-/r-1.0.0.tgz"},
+            }
+        });
+        fs::write(folder.path().join("package-lock.json"), lock.to_string()).unwrap();
+        for (path, scripts) in [
+            ("git-prep", r#"{"prepare":"node p.js"}"#),
+            ("git-plain", r#"{"test":"x"}"#),
+            ("parent/node_modules/nested-git", r#"{"prepare":"node p.js"}"#),
+            ("reg-prep", r#"{"prepare":"node p.js"}"#),
+        ] {
+            let package = folder.path().join("node_modules").join(path);
+            fs::create_dir_all(&package).unwrap();
+            fs::write(package.join("package.json"), format!(r#"{{"name":"p","scripts":{scripts}}}"#)).unwrap();
+        }
+        assert_eq!(scripted_packages(folder.path()).unwrap(), set(&["git-prep", "parent/node_modules/nested-git"]));
     }
 
     #[test]

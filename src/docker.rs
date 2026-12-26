@@ -388,6 +388,9 @@ pub struct Package {
     /// The text of each script npm runs on install. Missing in older saved results.
     #[serde(default)]
     pub scripts: Option<BTreeMap<String, String>>,
+    /// Dev dependencies of a git package with a `prepare` script that are not installed offline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_dev_dependencies: Vec<String>,
     pub chain: Option<crate::lockfile::Chain>,
 }
 

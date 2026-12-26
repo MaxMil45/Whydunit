@@ -1,0 +1,19 @@
+{
+  "findings": [
+    {
+      "behaviour": {
+        "Connect": "nested.test"
+      },
+      "causes": [
+        [
+          {
+            "Package": "wrapper/node_modules/nested-git"
+          }
+        ]
+      ]
+    }
+  ],
+  "influence": {
+    "nested.test": "TokenFound"
+  }
+}

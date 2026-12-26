@@ -174,7 +174,7 @@ fn write_receipt(text: &mut String, packages: &[Package], conclusions: &Conclusi
         writeln!(text, "No reportable behaviour linked to {} {noun}: {}", quiet.len(), quiet.join(", "))?;
     }
     if let Some(reason) = &conclusions.untested {
-        writeln!(text, "NOT TESTED: another date and username. {}", printable(reason))?;
+        writeln!(text, "NOT TESTED: {}", printable(reason))?;
     }
     if !conclusions.unsettled.is_empty() {
         writeln!(text, "\nUNRESOLVED: {UNSETTLED}")?;
@@ -421,7 +421,7 @@ mod tests {
 
     fn package(location: &str) -> Package {
         let name = location.rsplit("node_modules/").next().unwrap().to_owned();
-        Package { location: location.into(), name, version: "1.2.3".into(), scripts: None, chain: None }
+        Package { location: location.into(), name, version: "1.2.3".into(), scripts: None, missing_dev_dependencies: Vec::new(), chain: None }
     }
 
     fn set(names: &[&str]) -> Factors {
@@ -659,7 +659,7 @@ This covers one tested setup: Linux, a fake internet, fake secrets, two dates an
         assert!(!text.contains("No reportable behaviour seen") && !text.contains("No reportable behaviour linked"), "{text}");
         let conclusions = Conclusions { untested: Some("with x, it fails".into()), ..Default::default() };
         let text = render(&[package("a")], &conclusions);
-        assert!(text.contains("NOT TESTED: another date and username. with x, it fails\n"), "{text}");
+        assert!(text.contains("NOT TESTED: with x, it fails\n"), "{text}");
     }
 
     #[test]

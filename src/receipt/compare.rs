@@ -29,7 +29,7 @@ pub fn render_attention(changes: &Changes) -> String {
         })
         .collect();
     if wanted.new_untested {
-        lines.push("another date and username, which the new result did not test".into());
+        lines.push("something the new result could not test".into());
     }
     lines.extend(wanted.new_unsettled);
     let mut text = String::from("\nNEEDS ATTENTION, because it is new or changed\n");
