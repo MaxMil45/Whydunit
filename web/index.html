@@ -5,6 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Whydunit: find what made it happen</title>
 <meta name="description" content="Watch 40 packages narrow to the one that sent a secret away.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231d6f5f'/%3E%3Ccircle cx='14' cy='14' r='7' fill='none' stroke='white' stroke-width='3'/%3E%3Cpath d='M19 19l7 7' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<meta property="og:title" content="Whydunit: find what made it happen">
+<meta property="og:description" content="Watch 40 packages narrow to the one that sent a secret away.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://maxmil45.github.io/Whydunit/">
+<meta property="og:image" content="https://maxmil45.github.io/Whydunit/preview.png">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -15,7 +22,6 @@
 <main>
   <h1>Something in this install called <span id="host">a strange server</span>.</h1>
   <p class="lede">Forty packages ran code. One of them did it. Whydunit finds out which by reinstalling with some of them switched off.</p>
-  <p class="note">Whydunit only sees what happens during the install. It does not see what a package does later, when your code runs it.</p>
   <div class="controls">
     <button id="play" type="button">Find out why</button>
     <button id="back" type="button" class="quiet">Back</button>
@@ -33,9 +39,11 @@
     <p>Run it again with a different fake secret and compare what gets sent.</p>
     <div id="swaps"></div>
     <p class="verdict">The fake secret is inside what was sent.</p>
+    <p><a href="https://github.com/MaxMil45/Whydunit#try-it">Try Whydunit on your own project</a></p>
   </section>
   <noscript><p>This demo needs JavaScript. The <a href="https://github.com/MaxMil45/Whydunit">project page</a> explains the same thing in text.</p></noscript>
   <p class="note" id="note"></p>
+  <p class="note">Whydunit watches the install. It can also load each direct dependency and watch that, if you ask. It does not see what a package does later, when your code calls it.</p>
 </main>
 <script src="app.js" type="module"></script>
 </body>

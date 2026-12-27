@@ -2,7 +2,11 @@
 
 **Other tools show what your software did. Whydunit tests which package made it do it.**
 
-**[Watch the demo](https://maxmil45.github.io/Whydunit/)**: 40 packages narrow to the one that sent a secret away.
+[![The demo: 40 packages, one marked as the cause. It sent the fake secret in 5 of 5 runs with it alone and 0 of 5 without it.](web/preview.png)](https://maxmil45.github.io/Whydunit/)
+
+**[Watch the demo](https://maxmil45.github.io/Whydunit/)** in your browser, with nothing to install: 40 packages
+narrow to the one that sent a secret away. It replays a real recording with invented packages.
+
 Whydunit watches the install. With `--check-imports` it also watches what each direct dependency does
 when it is loaded. It does not see what a package does later, when your code calls it.
 
@@ -34,11 +38,11 @@ A change to the chain alone does not fail a baseline check.
 
 ## Try it
 
-You need [Docker](https://www.docker.com/) and [Rust](https://rustup.rs/). In a copy of this
-repository, install the `whydunit` command, then point it at a project:
+You need [Docker](https://www.docker.com/), running, and [Rust](https://rustup.rs/). Install the `whydunit`
+command, then point it at a project:
 
 ```sh
-cargo install --path .
+cargo install --git https://github.com/MaxMil45/Whydunit
 whydunit npm path/to/your/project
 ```
 
@@ -249,7 +253,8 @@ The [first attempt failed](docs/phase-0-results.md) with three false accusations
 [full audit](docs/adversarial-round-2.md) found many more, until all 47 scenarios got the right answer.
 [Five more](docs/date-and-username.md) cover the date and username, and
 [six](docs/replayed-downloads.md) cover replayed downloads.
-[Six more](docs/unusual-ports.md) cover unusual ports. The
+[Six more](docs/unusual-ports.md) cover unusual ports and [another six](docs/prepare-scripts.md) cover
+`prepare` scripts. The
 [results on real projects](docs/phase-1-results.md) are recorded too. The author wrote both the
 engine and the planted cases, so treat the scores as a regression test, not independent proof.
 
