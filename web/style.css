@@ -49,4 +49,5 @@ dd { margin: 0 0 .6rem; font-family: ui-monospace, Consolas, monospace; font-siz
 mark { background: var(--alarm); color: var(--alarm-ink); }
 .verdict { font-weight: 600; }
 .note { margin-top: 2rem; color: var(--soft); font-size: .92rem; max-width: 42rem; }
+.note + .note { margin-top: .75rem; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
