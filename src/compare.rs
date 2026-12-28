@@ -152,13 +152,8 @@ fn gaps(name: &str, side: &Baseline) -> impl Iterator<Item = String> {
     let doubts = c
         .unsettled
         .iter()
-        .map(|doubt| format!("The {name} result is unresolved: {doubt}"));
-    let all: Vec<_> = [stopped, untested, replayed]
-        .into_iter()
-        .flatten()
-        .chain(doubts)
-        .collect();
-    all.into_iter()
+        .map(move |doubt| format!("The {name} result is unresolved: {doubt}"));
+    [stopped, untested, replayed].into_iter().flatten().chain(doubts)
 }
 
 /// Every key in either map, in order, with what each map has for it.

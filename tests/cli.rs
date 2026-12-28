@@ -172,6 +172,31 @@ fn baseline_is_checked_before_docker_or_output_files() {
 }
 
 #[test]
+fn a_result_never_replaces_the_files_of_the_project() {
+    let project = project();
+    let folder = project.path().to_str().unwrap();
+    let path = |name: &str| project.path().join(name);
+    let refused = |option: &str, file: &std::path::Path| {
+        let (code, message) = whydunit(&["npm", folder, option, file.to_str().unwrap()]);
+        assert_eq!(code, Some(2));
+        assert!(message.contains("belongs to the project being checked"), "{message}");
+    };
+    for option in ["--json", "--report", "--sarif", "--log"] {
+        for name in ["package.json", "package-lock.json"] {
+            refused(option, &path(".").join(name));
+            assert_eq!(std::fs::read_to_string(path(name)).unwrap(), "{}");
+        }
+    }
+    // A missing one is not made either: an empty lockfile would only confuse npm.
+    std::fs::remove_file(path("package-lock.json")).unwrap();
+    refused("--json", &path("package-lock.json"));
+    assert!(!path("package-lock.json").exists());
+    // Any other file in the project folder is fine.
+    let (_, message) = whydunit(&["npm", folder, "--json", path("result.json").to_str().unwrap()]);
+    assert!(!message.contains("belongs to the project"), "{message}");
+}
+
+#[test]
 fn compares_two_saved_results_without_docker() {
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();

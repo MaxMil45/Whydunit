@@ -34,7 +34,7 @@ const SINK_START_LIMIT: Duration = Duration::from_secs(30);
 const DOWNLOADS: &str = "downloads";
 const FETCH_LIMIT: Duration = Duration::from_secs(600);
 /// Nothing else is copied, so tokens in `.npmrc` or `.env` stay on the host.
-const PROJECT_FILES: [&str; 2] = ["package.json", "package-lock.json"];
+pub const PROJECT_FILES: [&str; 2] = ["package.json", "package-lock.json"];
 const MAX_EVIDENCE_FILE: u64 = 64 * 1024 * 1024;
 /// Bound what is read from a failing container, since the package controls its output.
 const MAX_LOG_LINES: &str = "100";

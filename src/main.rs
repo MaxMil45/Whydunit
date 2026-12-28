@@ -13,7 +13,7 @@ use whydunit::{
     baseline::{Baseline, Comparison},
     compare::compare,
     conclude::{Conclusions, Record, Recorder, conclude, write_runs},
-    docker::{self, DockerRunner, Package, check_project},
+    docker::{self, DockerRunner, PROJECT_FILES, Package, check_project},
     gate::{Outcome, conditions, passes, run_scenario},
     imports::{self, Imports},
     lockfile::{Locked, explain, locked},
@@ -163,6 +163,17 @@ fn check_writable(file: &str) -> anyhow::Result<()> {
     File::options().create(true).append(true).open(file).map(drop).with_context(|| format!("could not write {file}"))
 }
 
+/// Whether both paths lead to the same file, which need not exist yet.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let resolve = |path: &Path| {
+        fs::canonicalize(path).ok().or_else(|| {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            Some(fs::canonicalize(parent).ok()?.join(path.file_name()?))
+        })
+    };
+    matches!((resolve(a), resolve(b)), (Some(a), Some(b)) if a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+}
+
 fn save(file: &str, contents: &impl Serialize) -> anyhow::Result<()> {
     let mut out = BufWriter::new(File::create(file).with_context(|| format!("could not write {file}"))?);
     serde_json::to_writer_pretty(&mut out, contents)?;
@@ -187,7 +198,14 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
     if let Some(path) = options.baseline {
         paths.insert(fs::canonicalize(path)?);
     }
-    for file in [options.json, options.report, options.log, options.sarif].into_iter().flatten() {
+    let outputs = || [options.json, options.report, options.log, options.sarif].into_iter().flatten();
+    let folder = Path::new(options.folder.unwrap_or("."));
+    for file in outputs() {
+        if PROJECT_FILES.iter().any(|input| same_file(Path::new(file), &folder.join(input))) {
+            bail!("{file} belongs to the project being checked. Choose another file for the result.");
+        }
+    }
+    for file in outputs() {
         check_writable(file)?;
         if !paths.insert(fs::canonicalize(file)?) {
             bail!("choose separate paths for the baseline and each output file");
