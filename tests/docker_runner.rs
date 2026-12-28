@@ -351,6 +351,8 @@ fn fetches_a_real_project_and_switches_its_scripts() {
     assert_eq!(fetched.packages.len(), 1);
     assert_eq!((fetched.packages[0].location.as_str(), fetched.packages[0].version.as_str()), ("esbuild", "0.25.0"));
     assert_eq!(fetched.packages[0].scripts, Some([("postinstall".into(), "node install.js".into())].into()));
+    let files = fetched.packages[0].files.as_ref().unwrap();
+    assert!(files.len() == 1 && files["install.js"].len() == 64, "{files:?}");
     let all = BTreeSet::from([Factor::Package("esbuild".into())]);
     let ran = |enabled| {
         let spec =
@@ -535,6 +537,23 @@ const out = spawnSync('node', ['/opt/whydunit/fetch.js'], {
 const markers = fs.readdirSync('/tmp').filter((n) => n.startsWith('ran-'));
 const { findMissingDevDependencies } = require('/opt/whydunit/prepare.js');
 fs.mkdirSync('/work/node_modules/@a/b', { recursive: true });
+const { namedFiles } = require('/opt/whydunit/named.js');
+fs.mkdirSync('/tmp/pkg/lib', { recursive: true });
+for (const [name, text] of [['a.js', 'A'], ['lib/index.js', 'B'], ['quoted.js', 'C'], ['binding.gyp', 'D'], ['unused.js', 'E'], ['..odd.js', 'F']]) {
+  fs.writeFileSync(`/tmp/pkg/${name}`, text);
+}
+fs.writeFileSync('/tmp/outside.js', 'secret');
+fs.symlinkSync('/tmp/outside.js', '/tmp/pkg/link.js');
+execFileSync('mkfifo', ['/tmp/pkg/pipe']);
+const names = (scripts, builds) => Object.keys(namedFiles('/tmp/pkg', scripts, builds)).sort();
+const named = {
+  plain: names({ install: 'node a.js || node missing.js' }),
+  guessed: names({ preinstall: 'node ./a && node lib', postinstall: 'node -e "require(\'./quoted.js\')"' }),
+  outside: names({ install: 'node ../outside.js link.js /tmp/outside.js /etc/passwd pipe . lib/' }),
+  odd: names({ install: 'node ..odd.js __proto__ constructor' }),
+  builds: names({ install: 'node-gyp rebuild' }, true),
+  hash: namedFiles('/tmp/pkg', { install: 'node a.js' }),
+};
 const devEdge = {
   nullVal: findMissingDevDependencies('/work', 'git-dev', null),
   arrayVal: findMissingDevDependencies('/work', 'git-dev', ['x']),
@@ -543,7 +562,7 @@ const devEdge = {
   scopedMixed: findMissingDevDependencies('/work', 'git-dev', { '@a/b': '1.0.0', '@a/missing': '1.0.0' }),
   traversal: findMissingDevDependencies('/work', 'git-dev', { '..': '1.0.0' }),
 };
-console.log(JSON.stringify({ status: out.status, stderr: out.stderr, markers, devEdge, packages: out.status === 0 ? JSON.parse(out.stdout) : null }));
+console.log(JSON.stringify({ status: out.status, stderr: out.stderr, markers, devEdge, named, packages: out.status === 0 ? JSON.parse(out.stdout) : null }));
 "#;
     let out = Command::new("docker")
         .args(["run", "--rm", "--network", "none", whydunit::image::tag(), "node", "-e", script])
@@ -561,6 +580,14 @@ console.log(JSON.stringify({ status: out.status, stderr: out.stderr, markers, de
     assert_eq!(dev["missing_dev_dependencies"], serde_json::json!(["missing-build-tool"]), "{got}");
     let spy = pkgs.iter().find(|p| p["location"] == "git-spy").unwrap();
     assert!(spy["scripts"]["prepare"].is_string() && spy["scripts"]["preprepare"].is_string() && spy["scripts"]["postprepare"].is_string(), "{got}");
+    assert_eq!(got["named"], serde_json::json!({
+        "plain": ["a.js"],
+        "guessed": ["a.js", "lib/index.js", "quoted.js"],
+        "outside": ["lib/index.js"],
+        "odd": ["..odd.js"],
+        "builds": ["binding.gyp"],
+        "hash": {"a.js": "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd"},
+    }));
     assert_eq!(got["devEdge"], serde_json::json!({
         "nullVal": [],
         "arrayVal": [],

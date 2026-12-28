@@ -738,6 +738,7 @@ mod tests {
             name: location.into(),
             version: "1.0.0".into(),
             scripts: None,
+            files: None,
             missing_dev_dependencies: missing.iter().map(|s| (*s).to_owned()).collect(),
             chain: None,
         }

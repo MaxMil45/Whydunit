@@ -120,7 +120,8 @@ Reports list such contacts first too.
 `compare` only reads the two files, so it needs no Docker and runs no package code. Add
 `--json <file>` for the full comparison. Add `--fail-on-findings` to exit with 1 when something new
 needs attention, by the same rules as with `--baseline`. Without it, differences alone exit with 0.
-The comparison lists contacts, files, install scripts, programs
+The comparison lists contacts, files, install scripts, changes to the files those scripts name
+(such as `install.js` in `node install.js`, but not what it loads), programs
 started in every run of some setup, and every dependency that differs in the lockfile. No cause
 is looked for when a program is started.
 
@@ -129,7 +130,7 @@ If an investigation stopped early, left something untested or replayed downloads
 says `INCOMPLETE COMPARISON` and marks such differences **unsure**. It exits with 2 if either
 investigation stopped early. Gone means not seen in the tested runs, not that it can never happen.
 Results saved before this command existed do not hold the lockfile, script text or programs, and
-the comparison says so. Use the same options for both results.
+older ones do not hold checksums of the files that scripts name. The comparison says so. Use the same options for both results.
 
 This differs from `--baseline`, which checks a new run against findings you have already accepted
 while it runs. `compare` works on two results you already have.

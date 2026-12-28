@@ -73,6 +73,7 @@ fn write_changes(text: &mut String, changes: &Changes) -> std::fmt::Result {
     )?;
     let quiet = counts == [0; 4]
         && changes.scripts.as_ref().is_some_and(Vec::is_empty)
+        && changes.files.as_ref().is_some_and(Vec::is_empty)
         && changes.processes.as_ref().is_some_and(Vec::is_empty);
     if quiet && changes.gaps.is_empty() {
         writeln!(text, "No difference was shown in what the install did.")?;
@@ -80,6 +81,7 @@ fn write_changes(text: &mut String, changes: &Changes) -> std::fmt::Result {
 
     write_dependencies(text, changes.dependencies.as_deref())?;
     write_scripts(text, changes)?;
+    write_files(text, changes)?;
     write_behaviours(text, changes)?;
     write_processes(text, changes)?;
     writeln!(text, "\n{LIMITS}")
@@ -144,7 +146,7 @@ fn write_scripts(text: &mut String, changes: &Changes) -> std::fmt::Result {
     if scripts.is_empty() {
         return writeln!(
             text,
-            "\nNo install script was added, removed or reworded. The files they run are not compared."
+            "\nNo install script was added, removed or reworded."
         );
     }
     let cut = |script: &str| {
@@ -172,6 +174,33 @@ fn write_scripts(text: &mut String, changes: &Changes) -> std::fmt::Result {
         }
     }
     Ok(())
+}
+
+/// The command can stay the same while the file it runs does not.
+fn write_files(text: &mut String, changes: &Changes) -> std::fmt::Result {
+    let Some(files) = &changes.files else {
+        return writeln!(
+            text,
+            "The files that install scripts run were not compared, because a result does not hold their checksums."
+        );
+    };
+    if files.is_empty() {
+        return writeln!(
+            text,
+            "No file named by an install script differs. What those files load is not compared."
+        );
+    }
+    writeln!(text, "\nFILES THAT INSTALL SCRIPTS NAME")?;
+    for one in files.iter().take(SHOWN) {
+        let what = match (one.before, one.after) {
+            (_, None) => "REMOVED",
+            (None, _) => "ADDED  ",
+            _ => "CHANGED",
+        };
+        line(text, &format!("  {what}  {}  {}", one.location, one.file))?;
+    }
+    write_rest(text, files.len())?;
+    writeln!(text, "What those files load is not compared.")
 }
 
 /// Comes before everything else. A missing cause or a gap in either result is said beside

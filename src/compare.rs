@@ -61,6 +61,16 @@ pub struct ScriptChange<'a> {
     pub after: Option<&'a str>,
 }
 
+/// A file that an install script names, and that is not the same in both results.
+/// `before` and `after` are checksums, and one is missing if only one result has the file.
+#[derive(Debug, Serialize)]
+pub struct FileChange<'a> {
+    pub location: &'a str,
+    pub file: &'a str,
+    pub before: Option<&'a str>,
+    pub after: Option<&'a str>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ProcessChange<'a> {
     pub program: &'a str,
@@ -76,9 +86,10 @@ pub struct Changes<'a> {
     pub(crate) new: &'a Baseline,
     /// Why something missing from a result may still happen. Empty if both are complete.
     pub gaps: Vec<String>,
-    /// These three are missing when a result does not hold what is needed to tell.
+    /// These four are missing when a result does not hold what is needed to tell.
     pub dependencies: Option<Vec<Moved<'a>>>,
     pub scripts: Option<Vec<ScriptChange<'a>>>,
+    pub files: Option<Vec<FileChange<'a>>>,
     pub processes: Option<Vec<ProcessChange<'a>>>,
     pub behaviours: Vec<Difference<'a>>,
 }
@@ -129,6 +140,7 @@ pub fn compare<'a>(old: &'a Baseline, new: &'a Baseline) -> Changes<'a> {
                 })
                 .collect()
         }),
+        files: files(old).zip(files(new)).map(|(a, b)| changed_files(&a, &b)),
         processes: processes(old, new),
         behaviours: behaviours(old, new),
     }
@@ -201,6 +213,36 @@ fn scripts(side: &Baseline) -> Option<BTreeMap<(&str, &str), &str>> {
         }
     }
     Some(found)
+}
+
+type Files<'a> = BTreeMap<&'a str, &'a BTreeMap<String, String>>;
+
+/// The files that each package's scripts name. `None` if they were never saved.
+fn files(side: &Baseline) -> Option<Files<'_>> {
+    if side.error.is_some() && side.packages.is_empty() {
+        return None;
+    }
+    let each = side.packages.iter();
+    each.map(|p| Some((p.location.as_str(), p.files.as_ref()?)))
+        .collect()
+}
+
+/// A package that only one result has is left out, since its scripts are listed already.
+fn changed_files<'a>(old: &Files<'a>, new: &Files<'a>) -> Vec<FileChange<'a>> {
+    let mut changes = Vec::new();
+    for (&location, &a) in old {
+        let Some(&b) = new.get(location) else {
+            continue;
+        };
+        let changed = both(a, b).filter(|(_, a, b)| a != b);
+        changes.extend(changed.map(|(file, a, b)| FileChange {
+            location,
+            file,
+            before: a.map(String::as_str),
+            after: b.map(String::as_str),
+        }));
+    }
+    changes
 }
 
 /// What to say about something that only one result has.
@@ -395,8 +437,8 @@ mod tests {
         json!({
             "version": env!("CARGO_PKG_VERSION"), "error": null, "downloads": [], "findings": findings,
             "packages": [
-                {"location": "tool", "name": "tool", "version": tool, "scripts": {"postinstall": "node a.js"}},
-                {"location": "other", "name": "other", "version": other, "scripts": {"install": "node b.js"}},
+                {"location": "tool", "name": "tool", "version": tool, "scripts": {"postinstall": "node a.js"}, "files": {"a.js": "1"}},
+                {"location": "other", "name": "other", "version": other, "scripts": {"install": "node b.js"}, "files": {"b.js": "2"}},
             ],
             "locked": {
                 "tool": {"version": tool, "contents": format!("sha512-tool{tool}")},
@@ -476,6 +518,40 @@ mod tests {
             text.contains("No difference was shown") && text.contains("No dependency differs"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_changed_file_behind_the_same_command_is_shown() {
+        let old = result("1.0.0", "1.0.0", &[]);
+        let mut new = old.clone();
+        new["packages"][0]["files"] = json!({"a.js": "9", "b\u{1b}[2J.js": "3"});
+        let text = check(&old, &new, &[]);
+        for line in [
+            "No install script was added, removed or reworded.",
+            "  CHANGED  tool  a.js\n",
+            "  ADDED    tool  b\\u{1b}[2J.js\n",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+        assert!(!text.contains("No difference was shown in what"), "{text}");
+        assert!(check(&new, &old, &[]).contains("  REMOVED  tool  b"));
+
+        // A package that is new is listed with its scripts, so its files add nothing.
+        let mut more = old.clone();
+        more["packages"].as_array_mut().unwrap().push(json!(
+            {"location": "extra", "name": "extra", "version": "1.0.0", "scripts": {"install": "node c.js"}, "files": {"c.js": "4"}}
+        ));
+        let text = check(&old, &more, &[]);
+        assert!(text.contains("ADDED    extra  install") && !text.contains("extra  c.js"), "{text}");
+
+        // Older results have no checksums, and that is never taken for "nothing changed".
+        let mut older = old.clone();
+        older["packages"][0].as_object_mut().unwrap().remove("files");
+        for (a, b) in [(&older, &old), (&old, &older)] {
+            let text = check(a, b, &[]);
+            assert!(text.contains("were not compared, because a result does not hold their checksums"), "{text}");
+            assert!(!text.contains("No difference was shown in what"), "{text}");
+        }
     }
 
     #[test]

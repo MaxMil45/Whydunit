@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { namedFiles } = require('/opt/whydunit/named.js');
 const { findMissingDevDependencies, readGitDependencies, readPrepareScripts } = require('/opt/whydunit/prepare.js');
 
 const NPM = '/usr/local/lib/node_modules/npm/bin/npm-cli.js';
@@ -54,7 +55,7 @@ function scan(modules, prefix) {
         // npm fills this in when there is something to compile and no script for it.
         if (builds && !kept.preinstall && !kept.install) kept.install = 'node-gyp rebuild';
         Object.assign(kept, prepScripts);
-        const item = { location, name: text(contents.name, location), version: text(contents.version, '?'), scripts: kept };
+        const item = { location, name: text(contents.name, location), version: text(contents.version, '?'), scripts: kept, files: namedFiles(folder, kept, builds) };
         if (hasPrepare) {
           const missing = findMissingDevDependencies('/work', location, contents.devDependencies);
           if (missing.length > 0) item.missing_dev_dependencies = missing;

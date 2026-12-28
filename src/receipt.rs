@@ -498,7 +498,7 @@ mod tests {
 
     fn package(location: &str) -> Package {
         let name = location.rsplit("node_modules/").next().unwrap().to_owned();
-        Package { location: location.into(), name, version: "1.2.3".into(), scripts: None, missing_dev_dependencies: Vec::new(), chain: None }
+        Package { location: location.into(), name, version: "1.2.3".into(), scripts: None, files: None, missing_dev_dependencies: Vec::new(), chain: None }
     }
 
     fn set(names: &[&str]) -> Factors {
