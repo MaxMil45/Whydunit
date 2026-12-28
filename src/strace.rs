@@ -205,8 +205,7 @@ impl Reader<'_> {
                 self.opened(call.opened_path().or_else(|| path_at(arg(0)?, arg(1)?))?, flags);
             }
             "creat" => self.wrote(call.opened_path().or_else(|| self.resolve(arg(0)?))?),
-            "truncate" => self.wrote(self.resolve(arg(0)?)?),
-            "mkdir" | "mknod" => self.wrote(self.resolve(arg(0)?)?),
+            "truncate" | "mkdir" | "mknod" => self.wrote(self.resolve(arg(0)?)?),
             "mkdirat" | "mknodat" => self.wrote(path_at(arg(0)?, arg(1)?)?),
             // A second name for a file gives access to it without ever opening the first.
             "link" => self.linked(self.resolve(arg(0)?)?, self.resolve(arg(1)?)?),
