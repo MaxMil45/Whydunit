@@ -42,6 +42,7 @@ pub fn direct(package_json: &str, locked: Option<&BTreeMap<String, Locked>>) -> 
             name: name.clone(),
             version: locked.and_then(|all| all.get(name)).map_or_else(|| "?".into(), |one| one.version.clone()),
             scripts: None,
+            files: None,
             missing_dev_dependencies: Vec::new(),
             chain: Some(Chain { names: vec![name.clone()], other_direct_dependencies: 0 }),
         })
