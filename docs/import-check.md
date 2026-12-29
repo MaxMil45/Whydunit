@@ -67,5 +67,6 @@ This is why it is off by default. A normal check says in one line that importing
 - A secret that an install script saved for later is not swapped, so the report can miss that it was sent.
 - Files that `--allow-downloads` replays during the install are not offered while packages are loaded.
 - Loading stops after 8 minutes in one run. Packages that were not reached are listed as not checked.
-- `compare` and the GitHub Action do not cover importing. `--fail-on-findings` does not fail only because a
-  package did not load.
+- `whydunit compare` compares import results when both saved files hold them, and says plainly when only
+  one or neither does. The GitHub Action enables this check with `check-imports: 'true'` (off by default).
+- `--fail-on-findings` does not fail only because a package did not load.

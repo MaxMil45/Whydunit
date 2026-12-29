@@ -6,6 +6,8 @@
 use crate::{
     baseline::{Baseline, Comparison, SecretChange, secret_change},
     conclude::Conclusions,
+    docker::Package,
+    imports::Imports,
     influence::Influence,
     lockfile::Locked,
     model::Behaviour,
@@ -77,6 +79,40 @@ pub struct ProcessChange<'a> {
     pub change: Change,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportsStatus {
+    Compared,
+    OnlyOld,
+    OnlyNew,
+    Neither,
+}
+
+/// A direct dependency that was added, removed or changed version between two import checks.
+#[derive(Debug, Serialize)]
+pub struct PackageChange<'a> {
+    pub location: &'a str,
+    pub before: Option<&'a str>,
+    pub after: Option<&'a str>,
+}
+
+/// A direct dependency that failed to load normally in at least one import check.
+#[derive(Debug, Serialize)]
+pub struct NotCheckedChange<'a> {
+    pub location: &'a str,
+    pub before: Option<&'a str>,
+    pub after: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub struct ImportChanges<'a> {
+    pub gaps: Vec<String>,
+    pub packages: Vec<PackageChange<'a>>,
+    pub not_checked: Vec<NotCheckedChange<'a>>,
+    pub processes: Option<Vec<ProcessChange<'a>>>,
+    pub behaviours: Vec<Difference<'a>>,
+}
+
 #[derive(Serialize)]
 pub struct Changes<'a> {
     version: &'static str,
@@ -92,6 +128,8 @@ pub struct Changes<'a> {
     pub files: Option<Vec<FileChange<'a>>>,
     pub processes: Option<Vec<ProcessChange<'a>>>,
     pub behaviours: Vec<Difference<'a>>,
+    pub imports_status: ImportsStatus,
+    pub imports: Option<ImportChanges<'a>>,
 }
 
 impl Changes<'_> {
@@ -100,10 +138,50 @@ impl Changes<'_> {
         self.old.error.is_some() || self.new.error.is_some()
     }
 
-    /// What `--fail-on-findings` fails for, by the same rules as `--baseline`.
+    /// What `--fail-on-findings` fails for on install, by the same rules as `--baseline`.
     pub fn attention(&self) -> Comparison {
         self.old
             .compare(&self.new.packages, &self.new.conclusions)
+    }
+
+    /// What `--fail-on-findings` fails for on import, when both results checked imports.
+    pub fn import_attention(&self) -> Option<Comparison> {
+        self.old.imports.as_ref()?;
+        let new = self.new.imports.as_ref()?;
+        Some(self.old.compare_imports(new))
+    }
+}
+
+/// One half of either the install comparison or the import comparison.
+#[derive(Clone, Copy)]
+struct Side<'a> {
+    error: Option<&'a str>,
+    conclusions: &'a Conclusions,
+    downloads: usize,
+    not_checked: Option<&'a BTreeMap<String, String>>,
+}
+
+impl Side<'_> {
+    fn is_incomplete(self) -> bool {
+        self.conclusions.is_incomplete() || self.not_checked.is_some_and(|m| !m.is_empty())
+    }
+}
+
+fn install_side(side: &Baseline) -> Side<'_> {
+    Side {
+        error: side.error.as_deref(),
+        conclusions: &side.conclusions,
+        downloads: side.downloads.len(),
+        not_checked: None,
+    }
+}
+
+fn import_side<'a>(side: &'a Baseline, imports: &'a Imports) -> Side<'a> {
+    Side {
+        error: side.error.as_deref(),
+        conclusions: &imports.conclusions,
+        downloads: 0,
+        not_checked: Some(&imports.not_checked),
     }
 }
 
@@ -119,6 +197,13 @@ const NEW_CAUSE: &str = "the proven cause or its conditions are different";
 const NEW_SECRETS: &str = "the effect of the fake secrets on what is sent is different";
 
 pub fn compare<'a>(old: &'a Baseline, new: &'a Baseline) -> Changes<'a> {
+    let (old_side, new_side) = (install_side(old), install_side(new));
+    let (imports_status, imports) = match (&old.imports, &new.imports) {
+        (Some(a), Some(b)) => (ImportsStatus::Compared, Some(compare_imports(old, a, new, b))),
+        (Some(_), None) => (ImportsStatus::OnlyOld, None),
+        (None, Some(_)) => (ImportsStatus::OnlyNew, None),
+        (None, None) => (ImportsStatus::Neither, None),
+    };
     Changes {
         version: env!("CARGO_PKG_VERSION"),
         old,
@@ -141,9 +226,93 @@ pub fn compare<'a>(old: &'a Baseline, new: &'a Baseline) -> Changes<'a> {
                 .collect()
         }),
         files: files(old).zip(files(new)).map(|(a, b)| changed_files(&a, &b)),
-        processes: processes(old, new),
-        behaviours: behaviours(old, new),
+        processes: processes(old_side, new_side),
+        behaviours: behaviours(old_side, new_side),
+        imports_status,
+        imports,
     }
+}
+
+fn compare_imports<'a>(
+    old_result: &'a Baseline,
+    old: &'a Imports,
+    new_result: &'a Baseline,
+    new: &'a Imports,
+) -> ImportChanges<'a> {
+    let (old_side, new_side) = (import_side(old_result, old), import_side(new_result, new));
+    ImportChanges {
+        gaps: import_gaps("old", old_result.error.as_deref(), old)
+            .chain(import_gaps("new", new_result.error.as_deref(), new))
+            .collect(),
+        packages: changed_packages(&old.packages, &new.packages),
+        not_checked: both(&old.not_checked, &new.not_checked)
+            .map(|(location, before, after)| NotCheckedChange {
+                location,
+                before: before.map(String::as_str),
+                after: after.map(String::as_str),
+            })
+            .collect(),
+        processes: processes(old_side, new_side),
+        behaviours: behaviours(old_side, new_side),
+    }
+}
+
+fn import_gaps<'a>(
+    name: &'a str,
+    error: Option<&'a str>,
+    imports: &'a Imports,
+) -> impl Iterator<Item = String> + 'a {
+    let stopped = error.map(|e| format!("The {name} investigation stopped early: {e}"));
+    let untested = imports
+        .conclusions
+        .untested
+        .as_ref()
+        .map(|reason| format!("The {name} import result left something untested: {reason}"));
+    let not_loaded = (!imports.not_checked.is_empty()).then(|| {
+        let count = imports.not_checked.len();
+        let noun = if count == 1 { "1 package" } else { "packages" };
+        let shown: Vec<_> = imports.not_checked.keys().take(5).map(String::as_str).collect();
+        let more = if count > shown.len() {
+            format!(" and {} more", count - shown.len())
+        } else {
+            String::new()
+        };
+        let label = if count == 1 {
+            noun.to_owned()
+        } else {
+            format!("{count} {noun}")
+        };
+        format!(
+            "The {name} import check did not load {label}: {}{more}",
+            shown.join(", ")
+        )
+    });
+    let doubts = imports
+        .conclusions
+        .unsettled
+        .iter()
+        .map(move |doubt| format!("The {name} import result is unresolved: {doubt}"));
+    [stopped, untested, not_loaded]
+        .into_iter()
+        .flatten()
+        .chain(doubts)
+}
+
+fn changed_packages<'a>(old: &'a [Package], new: &'a [Package]) -> Vec<PackageChange<'a>> {
+    let index = |list: &'a [Package]| -> BTreeMap<&'a str, &'a str> {
+        list.iter()
+            .map(|p| (p.location.as_str(), p.version.as_str()))
+            .collect()
+    };
+    let (a, b) = (index(old), index(new));
+    both(&a, &b)
+        .filter(|(_, before, after)| before != after)
+        .map(|(&location, before, after)| PackageChange {
+            location,
+            before: before.copied(),
+            after: after.copied(),
+        })
+        .collect()
 }
 
 fn gaps(name: &str, side: &Baseline) -> impl Iterator<Item = String> {
@@ -246,11 +415,11 @@ fn changed_files<'a>(old: &Files<'a>, new: &Files<'a>) -> Vec<FileChange<'a>> {
 }
 
 /// What to say about something that only one result has.
-fn one_sided(old: &Baseline, new: &Baseline, is_new: bool) -> Change {
+fn one_sided(old: Side<'_>, new: Side<'_>, is_new: bool) -> Change {
     let lacking = if is_new { old } else { new };
     // A replay on either side means that the two installs were not given the same things.
-    let replayed = !old.downloads.is_empty() || !new.downloads.is_empty();
-    if lacking.error.is_some() || lacking.conclusions.is_incomplete() || replayed {
+    let replayed = old.downloads > 0 || new.downloads > 0;
+    if lacking.error.is_some() || lacking.is_incomplete() || replayed {
         Change::Unsure
     } else if is_new {
         Change::New
@@ -259,7 +428,7 @@ fn one_sided(old: &Baseline, new: &Baseline, is_new: bool) -> Change {
     }
 }
 
-fn processes<'a>(old: &'a Baseline, new: &'a Baseline) -> Option<Vec<ProcessChange<'a>>> {
+fn processes<'a>(old: Side<'a>, new: Side<'a>) -> Option<Vec<ProcessChange<'a>>> {
     let (a, b) = (
         old.conclusions.processes.as_ref()?,
         new.conclusions.processes.as_ref()?,
@@ -279,8 +448,8 @@ fn processes<'a>(old: &'a Baseline, new: &'a Baseline) -> Option<Vec<ProcessChan
     Some(changed.collect())
 }
 
-fn behaviours<'a>(old: &'a Baseline, new: &'a Baseline) -> Vec<Difference<'a>> {
-    let index = |side: &'a Baseline| -> BTreeMap<&'a Behaviour, &'a Finding> {
+fn behaviours<'a>(old: Side<'a>, new: Side<'a>) -> Vec<Difference<'a>> {
+    let index = |side: Side<'a>| -> BTreeMap<&'a Behaviour, &'a Finding> {
         side.conclusions
             .findings
             .iter()
@@ -341,12 +510,12 @@ fn secrets_sent<'a>(host: &str, c: &'a Conclusions) -> Option<[BTreeSet<&'a str>
     affected.then(|| [found, depends_on.map(String::as_str).collect()])
 }
 
-fn new_secret<'a>(old: &Baseline, new: &'a Baseline, after: &Finding) -> Option<NewSecret<'a>> {
+fn new_secret<'a>(old: Side<'a>, new: Side<'a>, after: &Finding) -> Option<NewSecret<'a>> {
     let Behaviour::Connect(host) = &after.behaviour else {
         return None;
     };
-    let [found, depends_on] = secrets_sent(host, &new.conclusions)?;
-    if let Some([a, b]) = secrets_sent(host, &old.conclusions) {
+    let [found, depends_on] = secrets_sent(host, new.conclusions)?;
+    if let Some([a, b]) = secrets_sent(host, old.conclusions) {
         let mut names = found.iter().chain(&depends_on);
         if names.all(|name| a.contains(name) || b.contains(name)) {
             return None;
@@ -360,8 +529,8 @@ fn new_secret<'a>(old: &Baseline, new: &'a Baseline, after: &Finding) -> Option<
 }
 
 fn shared(
-    old: &Baseline,
-    new: &Baseline,
+    old: Side<'_>,
+    new: Side<'_>,
     before: &Finding,
     after: &Finding,
 ) -> (Change, Option<&'static str>) {
@@ -388,7 +557,7 @@ fn shared(
     if old.error.is_some() || new.error.is_some() {
         return (Change::InBoth, None);
     }
-    let (a, b) = (&old.conclusions, &new.conclusions);
+    let (a, b) = (old.conclusions, new.conclusions);
     if secret_change(&before.behaviour, a, b) == SecretChange::Same {
         (Change::InBoth, None)
     } else if settled(&before.behaviour, a) && settled(&before.behaviour, b) {
@@ -821,5 +990,173 @@ mod tests {
         assert_eq!(count(("1", "sha1-x"), ("1", "sha512-y")), 0);
         assert_eq!(count(("1", "sha512-x"), ("1", "sha512-y")), 1);
         assert_eq!(count(("?", "abc"), ("1", "abc")), 0);
+    }
+
+    fn import_result(packages: &[(&str, &str)], findings: &[Value], not_checked: &[(&str, &str)]) -> Value {
+        let influence: BTreeMap<_, _> = findings
+            .iter()
+            .filter_map(|f| f["behaviour"]["Connect"].as_str())
+            .map(|host| (host, "NotObserved"))
+            .collect();
+        let packages: Vec<_> = packages
+            .iter()
+            .map(|(name, version)| json!({"location": name, "name": name, "version": version}))
+            .collect();
+        let not_checked: BTreeMap<_, _> = not_checked.iter().copied().collect();
+        json!({
+            "packages": packages,
+            "not_checked": not_checked,
+            "findings": findings,
+            "influence": influence,
+            "by_cause": {},
+            "untested": null,
+            "depends_on": {},
+            "unsettled": [],
+            "processes": {"/usr/bin/node": true},
+        })
+    }
+
+    #[test]
+    fn imports_on_both_sides_are_compared_apart_from_installs() {
+        let mut old = result("1.0.0", "1.0.0", &[contact("install.test", "tool")]);
+        let mut new = result("2.0.0", "1.0.0", &[contact("install.test", "tool")]);
+        old["imports"] = import_result(
+            &[("alpha", "1.0.0"), ("removed-pkg", "0.5.0")],
+            &[contact("gone-import.test", "removed-pkg"), contact("same-import.test", "alpha")],
+            &[],
+        );
+        new["imports"] = import_result(
+            &[("alpha", "2.0.0"), ("added-pkg", "1.2.0")],
+            &[contact("new-import.test", "added-pkg"), contact("same-import.test", "alpha")],
+            &[],
+        );
+        new["imports"]["influence"]["new-import.test"] = leak(&["NPM_TOKEN"]);
+
+        let (old_b, new_b) = (load(&old), load(&new));
+        let changes = compare(&old_b, &new_b);
+        assert_eq!(changes.imports_status, ImportsStatus::Compared);
+        let imp = changes.imports.as_ref().unwrap();
+        assert_eq!(imp.packages.len(), 3);
+        assert!(changes.import_attention().unwrap().fails());
+        assert!(!changes.attention().fails());
+
+        let text = render_changes(&changes);
+        assert!(text.starts_with("WARNING: fake secrets affected what was sent to 1 contact"), "{text}");
+        assert!(text.contains("\nWHEN IMPORTED\n") && text.contains("WHEN INSTALLED\n"), "{text}");
+        assert!(text.contains("NEW  CONTACTS  new-import.test  CAUSE PROVEN"), "{text}");
+        assert!(text.contains("GONE  CONTACTS  gone-import.test"), "{text}");
+        assert!(text.contains("alpha  1.0.0 -> 2.0.0"), "{text}");
+        assert!(text.contains("removed-pkg  0.5.0 (removed)"), "{text}");
+        assert!(text.contains("added-pkg  1.2.0 (added)"), "{text}");
+        assert!(text.contains("No difference was shown in what the install did."), "{text}");
+        assert!(!text.contains("No difference was shown in what importing did."), "{text}");
+
+        let attention = crate::receipt::render_attention(&changes);
+        assert!(attention.contains("WHEN IMPORTED") && attention.contains("CONTACTS  new-import.test"), "{attention}");
+        assert!(!attention.contains("WHEN INSTALLED"), "{attention}");
+    }
+
+    #[test]
+    fn imports_on_one_side_or_neither_never_look_like_no_change() {
+        let plain = result("1.0.0", "1.0.0", &[]);
+        let mut with_imports = plain.clone();
+        with_imports["imports"] = import_result(
+            &[("alpha", "1.0.0")],
+            &[contact("imp.test", "alpha")],
+            &[],
+        );
+
+        let plain_b = load(&plain);
+        let with_imports_b = load(&with_imports);
+
+        let neither = compare(&plain_b, &plain_b);
+        assert_eq!(neither.imports_status, ImportsStatus::Neither);
+        assert!(neither.imports.is_none());
+        let text = render_changes(&neither);
+        assert!(text.contains("Neither result checked what packages do when imported"), "{text}");
+
+        let only_old = compare(&with_imports_b, &plain_b);
+        assert_eq!(only_old.imports_status, ImportsStatus::OnlyOld);
+        assert!(only_old.import_attention().is_none());
+        let text = render_changes(&only_old);
+        assert!(text.contains("only the old result checked"), "{text}");
+        assert!(text.contains("1 import finding that was not compared"), "{text}");
+
+        let only_new = compare(&plain_b, &with_imports_b);
+        assert_eq!(only_new.imports_status, ImportsStatus::OnlyNew);
+        assert!(only_new.import_attention().is_none());
+        let text = render_changes(&only_new);
+        assert!(text.contains("only the new result checked"), "{text}");
+        assert!(text.contains("1 import finding that was not compared"), "{text}");
+    }
+
+    #[test]
+    fn old_saved_file_without_optional_fields_still_compares() {
+        let old_saved = json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "error": null,
+            "downloads": [],
+            "packages": [{"location": "tool", "name": "tool", "version": "1.0.0"}],
+            "findings": [],
+            "influence": {},
+            "by_cause": {},
+            "untested": null,
+            "depends_on": {}
+        });
+        let mut newer = result("1.0.0", "1.0.0", &[]);
+        newer["imports"] = import_result(&[("alpha", "1.0.0")], &[], &[]);
+        let (old_b, new_b) = (load(&old_saved), load(&newer));
+        let changes = compare(&old_b, &new_b);
+        assert_eq!(changes.imports_status, ImportsStatus::OnlyNew);
+        let text = render_changes(&changes);
+        assert!(text.contains("Dependencies were not compared"), "{text}");
+        assert!(text.contains("only the new result checked"), "{text}");
+    }
+
+    #[test]
+    fn incomplete_or_failed_imports_never_claim_gone_or_no_change() {
+        let mut old = result("1.0.0", "1.0.0", &[]);
+        old["imports"] = import_result(&[("alpha", "1.0.0")], &[contact("imp.test", "alpha")], &[]);
+        let mut not_loaded = result("1.0.0", "1.0.0", &[]);
+        not_loaded["imports"] = import_result(&[("alpha", "1.0.0")], &[], &[("alpha", "window is not defined")]);
+
+        let text = render_changes(&compare(&load(&old), &load(&not_loaded)));
+        assert!(text.contains("WHEN IMPORTED") && text.contains("INCOMPLETE COMPARISON"), "{text}");
+        assert!(text.contains("did not load 1 package: alpha"), "{text}");
+        assert!(text.contains("NOT CHECKED ON IMPORT") && text.contains("NEW ONLY alpha  window is not defined"), "{text}");
+        assert!(text.contains("UNSURE:") && !text.contains("GONE  CONTACTS  imp.test"), "{text}");
+
+        let mut untested = result("1.0.0", "1.0.0", &[]);
+        untested["imports"] = import_result(&[("alpha", "1.0.0")], &[], &[]);
+        untested["imports"]["untested"] = json!("clock test failed");
+        let text = render_changes(&compare(&load(&old), &load(&untested)));
+        assert!(text.contains("left something untested: clock test failed"), "{text}");
+        assert!(!text.contains("GONE  CONTACTS  imp.test"), "{text}");
+
+        let mut failed = result("1.0.0", "1.0.0", &[]);
+        failed["error"] = json!("while checking what happens on import: container stopped");
+        failed["imports"] = import_result(&[("alpha", "1.0.0")], &[], &[]);
+        let (old_b, failed_b) = (load(&old), load(&failed));
+        let changes = compare(&old_b, &failed_b);
+        assert!(changes.stopped());
+        let text = render_changes(&changes);
+        assert!(text.contains("The new investigation stopped early"), "{text}");
+        assert!(!text.contains("GONE  CONTACTS  imp.test"), "{text}");
+    }
+
+    #[test]
+    fn hostile_import_names_and_errors_are_escaped() {
+        let attack = "<b>pkg</b>\x1b[31m\n@team [x](https://bad)\u{202e}";
+        let mut old = result("1.0.0", "1.0.0", &[]);
+        let mut new = result("1.0.0", "1.0.0", &[]);
+        old["imports"] = import_result(&[], &[], &[]);
+        new["imports"] = import_result(&[(attack, "1.0.0\x1b[2J")], &[], &[(attack, "boom <img>\n\x1b[31m\u{202e}")]);
+        new["error"] = json!("while checking import: <script>\x1b[2J\nline2");
+
+        let text = render_changes(&compare(&load(&old), &load(&new)));
+        assert!(!text.contains('\x1b') && !text.contains('\u{202e}'), "{text}");
+        assert!(text.contains(r"\u{1b}[31m") && text.contains(r"\u{202e}"), "{text}");
+        assert!(text.contains(r"<b>pkg</b>\u{1b}[31m\n@team [x](https://bad)\u{202e}  1.0.0\u{1b}[2J (added)"), "{text}");
+        assert!(text.contains(r"boom <img>\n\u{1b}[31m\u{202e}"), "{text}");
     }
 }

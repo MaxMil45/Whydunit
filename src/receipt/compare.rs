@@ -1,9 +1,9 @@
 //! Plain text for the difference between two results.
 
 use super::*;
-use crate::{
-    baseline::Baseline,
-    compare::{Change, Changes, Difference, Moved, NOT_PROVEN},
+use crate::compare::{
+    Change, Changes, Difference, ImportChanges, ImportsStatus, Moved, NOT_PROVEN,
+    NotCheckedChange, PackageChange, ProcessChange,
 };
 
 /// Longer lists are cut short here. The JSON has everything.
@@ -18,10 +18,29 @@ pub fn render_changes(changes: &Changes) -> String {
 
 /// Says what `--fail-on-findings` failed for, since some of it is only unsure above.
 pub fn render_attention(changes: &Changes) -> String {
-    let wanted = changes.attention();
+    let mut text = String::from("\nNEEDS ATTENTION, because it is new or changed\n");
+    let show_phases = changes.imports.is_some();
+    let install = changes.attention();
+    if install.fails() {
+        if show_phases {
+            writeln!(text, "  WHEN INSTALLED").expect("writing to a string cannot fail");
+        }
+        write_attention_items(&mut text, &changes.behaviours, &install);
+    }
+    if let (Some(imports), Some(wanted)) = (&changes.imports, changes.import_attention())
+        && wanted.fails()
+    {
+        writeln!(text, "  WHEN IMPORTED").expect("writing to a string cannot fail");
+        write_attention_items(&mut text, &imports.behaviours, &wanted);
+    }
+    text
+}
+
+fn write_attention_items(text: &mut String, behaviours: &[Difference], wanted: &Comparison) {
     // These are already in order of importance.
-    let listed = changes.behaviours.iter().map(|d| d.behaviour);
-    let mut lines: Vec<_> = listed
+    let mut lines: Vec<_> = behaviours
+        .iter()
+        .map(|d| d.behaviour)
         .filter(|behaviour| wanted.new.contains(behaviour))
         .map(|behaviour| {
             let (verb, target) = action(behaviour);
@@ -31,13 +50,11 @@ pub fn render_attention(changes: &Changes) -> String {
     if wanted.new_untested {
         lines.push("something the new result could not test".into());
     }
-    lines.extend(wanted.new_unsettled);
-    let mut text = String::from("\nNEEDS ATTENTION, because it is new or changed\n");
+    lines.extend(wanted.new_unsettled.iter().cloned());
     for one in lines.iter().take(SHOWN) {
-        line(&mut text, &format!("  {one}")).expect("writing to a string cannot fail");
+        line(text, &format!("  {one}")).expect("writing to a string cannot fail");
     }
-    write_rest(&mut text, lines.len()).expect("writing to a string cannot fail");
-    text
+    write_rest(text, lines.len()).expect("writing to a string cannot fail");
 }
 
 /// Every line may hold text from a package, so none is written in any other way.
@@ -45,16 +62,60 @@ fn line(text: &mut String, value: &str) -> std::fmt::Result {
     writeln!(text, "{}", printable(value))
 }
 
+struct Section<'a> {
+    old_packages: &'a [Package],
+    old_conclusions: &'a Conclusions,
+    new_packages: &'a [Package],
+    new_conclusions: &'a Conclusions,
+    dependencies: Option<&'a [Moved<'a>]>,
+    package_changes: Option<&'a [PackageChange<'a>]>,
+    behaviours: &'a [Difference<'a>],
+}
+
+fn install_section<'a>(changes: &'a Changes<'a>) -> Section<'a> {
+    Section {
+        old_packages: &changes.old.packages,
+        old_conclusions: &changes.old.conclusions,
+        new_packages: &changes.new.packages,
+        new_conclusions: &changes.new.conclusions,
+        dependencies: changes.dependencies.as_deref(),
+        package_changes: None,
+        behaviours: &changes.behaviours,
+    }
+}
+
+fn import_section<'a>(changes: &'a Changes<'a>, imports: &'a ImportChanges<'a>) -> Option<Section<'a>> {
+    let (old, new) = (changes.old.imports.as_ref()?, changes.new.imports.as_ref()?);
+    Some(Section {
+        old_packages: &old.packages,
+        old_conclusions: &old.conclusions,
+        new_packages: &new.packages,
+        new_conclusions: &new.conclusions,
+        dependencies: None,
+        package_changes: Some(&imports.packages),
+        behaviours: &imports.behaviours,
+    })
+}
+
+fn count_behaviours(behaviours: &[Difference]) -> ([usize; 4], usize) {
+    let count = |change| behaviours.iter().filter(|d| d.change == change).count();
+    (
+        [Change::New, Change::Gone, Change::Changed, Change::Unsure].map(count),
+        count(Change::InBoth),
+    )
+}
+
 fn write_changes(text: &mut String, changes: &Changes) -> std::fmt::Result {
-    let count = |change| {
-        changes
-            .behaviours
-            .iter()
-            .filter(|d| d.change == change)
-            .count()
-    };
-    let counts = [Change::New, Change::Gone, Change::Changed, Change::Unsure].map(count);
-    write_secrets(text, changes)?;
+    let install = install_section(changes);
+    let imports = changes
+        .imports
+        .as_ref()
+        .and_then(|i| import_section(changes, i).map(|s| (i, s)));
+    write_secrets(text, &install, imports.as_ref().map(|(_, s)| s))?;
+    if imports.is_some() {
+        writeln!(text, "WHEN INSTALLED\n")?;
+    }
+    let (counts, shared) = count_behaviours(&changes.behaviours);
     if !changes.gaps.is_empty() {
         writeln!(text, "INCOMPLETE COMPARISON")?;
         for gap in &changes.gaps {
@@ -66,7 +127,6 @@ fn write_changes(text: &mut String, changes: &Changes) -> std::fmt::Result {
         )?;
     }
     let [new, gone, changed, unsure] = counts;
-    let shared = count(Change::InBoth);
     writeln!(
         text,
         "Behaviours: {new} new, {gone} gone, {changed} changed, {unsure} unsure, {shared} in both"
@@ -82,9 +142,128 @@ fn write_changes(text: &mut String, changes: &Changes) -> std::fmt::Result {
     write_dependencies(text, changes.dependencies.as_deref())?;
     write_scripts(text, changes)?;
     write_files(text, changes)?;
-    write_behaviours(text, changes)?;
-    write_processes(text, changes)?;
-    writeln!(text, "\n{LIMITS}")
+    write_behaviours(text, &install)?;
+    write_processes(text, changes.processes.as_deref())?;
+
+    match imports {
+        Some((import_changes, section)) => {
+            writeln!(text, "\n{LIMITS}")?;
+            write_import_changes(text, import_changes, &section)
+        }
+        None => {
+            write_imports_not_compared(text, changes)?;
+            writeln!(text, "\n{LIMITS}")
+        }
+    }
+}
+
+fn write_import_changes(
+    text: &mut String,
+    imports: &ImportChanges,
+    section: &Section,
+) -> std::fmt::Result {
+    writeln!(text, "\nWHEN IMPORTED\n")?;
+    let (counts, shared) = count_behaviours(&imports.behaviours);
+    if !imports.gaps.is_empty() {
+        writeln!(text, "INCOMPLETE COMPARISON")?;
+        for gap in &imports.gaps {
+            line(text, &format!("  {gap}"))?;
+        }
+        writeln!(
+            text,
+            "What an incomplete result does not show may still happen.\n"
+        )?;
+    }
+    let [new, gone, changed, unsure] = counts;
+    writeln!(
+        text,
+        "Behaviours: {new} new, {gone} gone, {changed} changed, {unsure} unsure, {shared} in both"
+    )?;
+    let quiet = counts == [0; 4]
+        && imports.packages.is_empty()
+        && imports.not_checked.is_empty()
+        && imports.processes.as_ref().is_some_and(Vec::is_empty);
+    if quiet && imports.gaps.is_empty() {
+        writeln!(text, "No difference was shown in what importing did.")?;
+    }
+    write_direct_packages(text, &imports.packages)?;
+    write_not_checked(text, &imports.not_checked)?;
+    write_behaviours(text, section)?;
+    write_processes(text, imports.processes.as_deref())?;
+    writeln!(text, "\n{IMPORT_LIMITS}")
+}
+
+fn write_direct_packages(text: &mut String, packages: &[PackageChange]) -> std::fmt::Result {
+    if packages.is_empty() {
+        return writeln!(
+            text,
+            "\nNo direct dependency was added, removed or changed version."
+        );
+    }
+    writeln!(text, "\nDIRECT DEPENDENCIES THAT DIFFER")?;
+    for one in packages.iter().take(SHOWN) {
+        let change = format_package_change(one);
+        line(text, &format!("  {change}"))?;
+    }
+    write_rest(text, packages.len())
+}
+
+fn format_package_change(one: &PackageChange) -> String {
+    match (one.before, one.after) {
+        (Some(a), Some(b)) => format!("{}  {a} -> {b}", one.location),
+        (Some(a), None) => format!("{}  {a} (removed)", one.location),
+        (None, Some(b)) => format!("{}  {b} (added)", one.location),
+        (None, None) => one.location.to_owned(),
+    }
+}
+
+fn write_not_checked(text: &mut String, not_checked: &[NotCheckedChange]) -> std::fmt::Result {
+    if not_checked.is_empty() {
+        return Ok(());
+    }
+    writeln!(text, "\nNOT CHECKED ON IMPORT")?;
+    for one in not_checked.iter().take(SHOWN) {
+        let note = match (one.before, one.after) {
+            (Some(a), Some(b)) if a == b => format!("BOTH     {}  {b}", one.location),
+            (Some(a), Some(b)) => format!("CHANGED  {}  was: {a} | now: {b}", one.location),
+            (Some(a), None) => format!("OLD ONLY {}  {a}", one.location),
+            (None, Some(b)) => format!("NEW ONLY {}  {b}", one.location),
+            (None, None) => one.location.to_owned(),
+        };
+        line(text, &format!("  {note}"))?;
+    }
+    write_rest(text, not_checked.len())
+}
+
+fn write_imports_not_compared(text: &mut String, changes: &Changes) -> std::fmt::Result {
+    let message = match changes.imports_status {
+        ImportsStatus::Neither => {
+            "Only installs were compared. Neither result checked what packages do when imported."
+        }
+        ImportsStatus::OnlyOld => {
+            "Import behaviour was not compared, because only the old result checked what packages do when imported."
+        }
+        ImportsStatus::OnlyNew => {
+            "Import behaviour was not compared, because only the new result checked what packages do when imported."
+        }
+        ImportsStatus::Compared => return Ok(()),
+    };
+    writeln!(text, "\n{message}")?;
+    let single = match changes.imports_status {
+        ImportsStatus::OnlyOld => changes.old.imports.as_ref().map(|i| ("old", i)),
+        ImportsStatus::OnlyNew => changes.new.imports.as_ref().map(|i| ("new", i)),
+        _ => None,
+    };
+    if let Some((side, imports)) = single && !imports.conclusions.findings.is_empty() {
+        let count = imports.conclusions.findings.len();
+        let (noun, verb) = if count == 1 {
+            ("finding", "was")
+        } else {
+            ("findings", "were")
+        };
+        writeln!(text, "The {side} result holds {count} import {noun} that {verb} not compared.")?;
+    }
+    Ok(())
 }
 
 fn write_dependencies(text: &mut String, moved: Option<&[Moved]>) -> std::fmt::Result {
@@ -205,9 +384,10 @@ fn write_files(text: &mut String, changes: &Changes) -> std::fmt::Result {
 
 /// Comes before everything else. A missing cause or a gap in either result is said beside
 /// the contact, since it does not change what was sent.
-fn write_secrets(text: &mut String, changes: &Changes) -> std::fmt::Result {
-    let sent = || changes.behaviours.iter().filter(|d| d.new_secret.is_some());
-    let noun = match sent().count() {
+fn write_secrets(text: &mut String, install: &Section, imports: Option<&Section>) -> std::fmt::Result {
+    let count_sent = |s: &Section| s.behaviours.iter().filter(|d| d.new_secret.is_some()).count();
+    let total = count_sent(install) + imports.map_or(0, count_sent);
+    let noun = match total {
         0 => return Ok(()),
         1 => "1 contact".into(),
         n => format!("{n} contacts"),
@@ -216,7 +396,23 @@ fn write_secrets(text: &mut String, changes: &Changes) -> std::fmt::Result {
         text,
         "WARNING: fake secrets affected what was sent to {noun}, which the old result did not show"
     )?;
-    for one in sent() {
+    let both = imports.is_some();
+    write_secret_section(text, install, both.then_some("WHEN INSTALLED"))?;
+    if let Some(imports) = imports {
+        write_secret_section(text, imports, Some("WHEN IMPORTED"))?;
+    }
+    writeln!(text)
+}
+
+fn write_secret_section(text: &mut String, section: &Section, label: Option<&str>) -> std::fmt::Result {
+    let sent: Vec<_> = section.behaviours.iter().filter(|d| d.new_secret.is_some()).collect();
+    if sent.is_empty() {
+        return Ok(());
+    }
+    if let Some(label) = label {
+        writeln!(text, "\n{label}")?;
+    }
+    for one in sent {
         let (Some(after), Some(secret)) = (one.after, &one.new_secret) else {
             continue;
         };
@@ -237,19 +433,19 @@ fn write_secrets(text: &mut String, changes: &Changes) -> std::fmt::Result {
         if let Some(why) = one.why.filter(|why| *why != NOT_PROVEN) {
             line(text, &format!("  Compared  {why}"))?;
         }
-        write_was(text, one, changes)?;
-        write_evidence(text, after, changes.new, changes)?;
+        write_was(text, one, section)?;
+        write_evidence(text, after, section.new_packages, section.new_conclusions, section)?;
     }
-    writeln!(text)
+    Ok(())
 }
 
 /// Only what differs, so that the same evidence is not read twice.
-fn write_was(text: &mut String, one: &Difference, changes: &Changes) -> std::fmt::Result {
+fn write_was(text: &mut String, one: &Difference, section: &Section) -> std::fmt::Result {
     let (Some(before), Some(after)) = (one.before, one.after) else {
         return Ok(());
     };
-    let now = details(after, &changes.new.packages, &changes.new.conclusions);
-    for (label, value) in details(before, &changes.old.packages, &changes.old.conclusions) {
+    let now = details(after, section.new_packages, section.new_conclusions);
+    for (label, value) in details(before, section.old_packages, section.old_conclusions) {
         if matches!(label.trim(), "Cause" | "or" | "Only when" | "Secret")
             && !now.contains(&(label, value.clone()))
         {
@@ -259,24 +455,24 @@ fn write_was(text: &mut String, one: &Difference, changes: &Changes) -> std::fmt
     Ok(())
 }
 
-fn write_behaviours(text: &mut String, changes: &Changes) -> std::fmt::Result {
+fn write_behaviours(text: &mut String, section: &Section) -> std::fmt::Result {
     // The warning at the top already shows the others in full.
-    let behaviours = || changes.behaviours.iter().filter(|d| d.new_secret.is_none());
+    let behaviours = || section.behaviours.iter().filter(|d| d.new_secret.is_none());
     let what = |entry: &Entry| {
         let (verb, what) = action(&entry.finding.behaviour);
         format!("{verb}  {}", entry.group.as_deref().unwrap_or(what))
     };
     for (change, label) in [(Change::New, "NEW"), (Change::Gone, "GONE")] {
-        let side = if change == Change::New {
-            changes.new
+        let (packages, conclusions) = if change == Change::New {
+            (section.new_packages, section.new_conclusions)
         } else {
-            changes.old
+            (section.old_packages, section.old_conclusions)
         };
         let wanted = behaviours().filter(|d| d.change == change);
         for entry in group_findings(wanted.filter_map(|d| d.after.or(d.before)).collect()) {
             writeln!(text)?;
             line(text, &format!("{label}  {}", what(&entry)))?;
-            write_evidence(text, entry.finding, side, changes)?;
+            write_evidence(text, entry.finding, packages, conclusions, section)?;
         }
     }
     for one in behaviours().filter(|d| d.change == Change::Changed) {
@@ -290,8 +486,8 @@ fn write_behaviours(text: &mut String, changes: &Changes) -> std::fmt::Result {
             text,
             &format!("  Why       {}", one.why.unwrap_or_default()),
         )?;
-        write_was(text, one, changes)?;
-        write_evidence(text, after, changes.new, changes)?;
+        write_was(text, one, section)?;
+        write_evidence(text, after, section.new_packages, section.new_conclusions, section)?;
     }
     let mut reasons: BTreeMap<&str, Vec<&Finding>> = BTreeMap::new();
     for one in behaviours().filter(|d| d.change == Change::Unsure) {
@@ -303,13 +499,12 @@ fn write_behaviours(text: &mut String, changes: &Changes) -> std::fmt::Result {
     for (why, findings) in reasons {
         writeln!(text, "\nUNSURE: {why}")?;
         for entry in group_findings(findings) {
-            let known = |side: &Baseline| {
-                side.conclusions
-                    .findings
+            let known = |c: &Conclusions| {
+                c.findings
                     .iter()
                     .any(|f| f.behaviour == entry.finding.behaviour)
             };
-            let place = match (known(changes.old), known(changes.new)) {
+            let place = match (known(section.old_conclusions), known(section.new_conclusions)) {
                 (true, false) => "  (old only)",
                 (false, true) => "  (new only)",
                 _ => "",
@@ -331,22 +526,29 @@ fn write_behaviours(text: &mut String, changes: &Changes) -> std::fmt::Result {
 fn write_evidence(
     text: &mut String,
     finding: &Finding,
-    side: &Baseline,
-    changes: &Changes,
+    packages: &[Package],
+    conclusions: &Conclusions,
+    section: &Section,
 ) -> std::fmt::Result {
-    let mut rows = details(finding, &side.packages, &side.conclusions);
-    if let (Verdict::Proven { causes }, Some(moved)) = (&finding.verdict, &changes.dependencies) {
-        for place in causes
-            .iter()
-            .flatten()
-            .filter_map(location)
-            .collect::<BTreeSet<_>>()
-        {
-            let version = moved.iter().find(|m| m.location == place).map_or_else(
-                || format!("{place} is the same in both lockfiles, so look at what else differs"),
-                versions,
-            );
-            rows.push(("Version", version));
+    let mut rows = details(finding, packages, conclusions);
+    if let Verdict::Proven { causes } = &finding.verdict {
+        let places: BTreeSet<_> = causes.iter().flatten().filter_map(location).collect();
+        if let Some(moved) = section.dependencies {
+            for place in places {
+                let version = moved.iter().find(|m| m.location == place).map_or_else(
+                    || format!("{place} is the same in both lockfiles, so look at what else differs"),
+                    versions,
+                );
+                rows.push(("Version", version));
+            }
+        } else if let Some(pkg_changes) = section.package_changes {
+            for place in places {
+                let version = pkg_changes.iter().find(|m| m.location == place).map_or_else(
+                    || format!("{place} is the same version in both results, so look at what else differs"),
+                    format_package_change,
+                );
+                rows.push(("Version", version));
+            }
         }
     }
     for (label, value) in rows {
@@ -355,8 +557,8 @@ fn write_evidence(
     Ok(())
 }
 
-fn write_processes(text: &mut String, changes: &Changes) -> std::fmt::Result {
-    let Some(processes) = &changes.processes else {
+fn write_processes(text: &mut String, processes: Option<&[ProcessChange]>) -> std::fmt::Result {
+    let Some(processes) = processes else {
         return writeln!(
             text,
             "\nProcesses were not compared, because a result does not list any."

@@ -35,7 +35,6 @@ const IMPORT_LIMITS: &str = "This covers one tested setup, as for the install. O
                              with what that loads. None of its functions were called, so it does not mean a package is safe.";
 const IMPORT_STOPPED: &str = "This check stopped before it could finish, so nothing can be concluded from it.";
 pub const NOT_IMPORTED: &str = "Code that runs when a package is imported was not checked.";
-pub const COMPARES_INSTALLS: &str = "Only installs are compared. What packages do when imported is not compared here.";
 const UNSETTLED: &str = "Downloads were replayed, and a real install might do something else. No package is cleared.";
 /// Five or more writes or deletes inside one folder are shown as a single line.
 const GROUP_THRESHOLD: usize = 5;
