@@ -47,8 +47,25 @@ fn mistakes_with_the_folder_show_before_docker_is_needed() {
         std::fs::write(&lock, contents).unwrap();
         refused(folder, &format!("on this computer: {named}Whydunit does not support workspaces"));
     }
+    for contents in ["", "{", "[]", "null", "<<<<<<< HEAD\n{}", "{}\0", "\u{feff}"] {
+        std::fs::write(&lock, contents).unwrap();
+        refused(folder, "package-lock.json is empty, damaged or not a JSON object: ");
+    }
+    std::fs::write(&lock, [0xff, 0xfe, b'{', 0, b'}', 0]).unwrap();
+    refused(folder, "package-lock.json is empty, damaged or not a JSON object: ");
+    std::fs::write(&lock, "\u{feff}{}").unwrap();
+    assert!(whydunit(&["npm", folder]).1.contains("Docker is not installed"));
+    std::fs::write(&file, "{").unwrap();
+    refused(folder, "package.json is empty, damaged or not a JSON object: ");
+    std::fs::write(&file, "{}").unwrap();
     std::fs::remove_file(&lock).unwrap();
     refused(folder, "has no package-lock.json. Run `npm install --package-lock-only` there first.");
+    for other in ["bun.lockb", "bun.lock", "yarn.lock", "pnpm-lock.yaml"] {
+        std::fs::write(dir.path().join(other), "").unwrap();
+        refused(folder, &format!("has no package-lock.json. Whydunit reads only npm lockfiles, not {other}."));
+    }
+    std::fs::write(dir.path().join("npm-shrinkwrap.json"), "{}").unwrap();
+    refused(folder, "has no package-lock.json. Whydunit does not read its npm-shrinkwrap.json.");
     std::fs::create_dir(&lock).unwrap();
     refused(folder, "could not read");
     std::fs::remove_file(&file).unwrap();
@@ -253,6 +270,8 @@ fn compare_can_fail_when_something_new_needs_attention() {
         let (code, text) = run(&[&["compare", &old, &new], args].concat());
         assert!(code == Some(1) && text.contains("NEEDS ATTENTION") && text.contains("  CONTACTS  evil.test\n"), "{text}");
     }
+    // Neither result looked at imports, so nobody should think that they were compared.
+    assert!(run(&["compare", &old, &old]).1.contains("What packages do when imported is not compared here."));
     // What was there before, or has gone, is not new.
     assert_eq!(run(&["compare", &new, &new, "--fail-on-findings"]).0, Some(0));
     assert_eq!(run(&["compare", &new, &old, "--fail-on-findings"]).0, Some(0));

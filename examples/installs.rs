@@ -137,7 +137,7 @@ fn main() -> anyhow::Result<()> {
 /// Error messages can include paths and addresses. Retain only the failure class.
 fn failure(outcome: &anyhow::Result<()>) -> &'static str {
     let msg = outcome.as_ref().err().map(ToString::to_string).unwrap_or_default();
-    if msg.contains("fails before anything") {
+    if msg.contains("before Whydunit switched any package off") {
         "install failed"
     } else if msg.contains("no stable baseline") {
         "unstable"

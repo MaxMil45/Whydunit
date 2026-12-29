@@ -19,7 +19,10 @@ use whydunit::{
     lockfile::{Locked, explain, locked},
     model::{Factor, Factors, Project, RunResult, RunSpec, Runner, Stage},
     progress::Progress,
-    receipt::{NOT_IMPORTED, RETRY_WARNING, printable, render_attention, render_changes, render_comparison, render_imports, report, sarif},
+    receipt::{
+        COMPARES_INSTALLS, NOT_IMPORTED, RETRY_WARNING, printable, render_attention, render_changes, render_comparison, render_imports,
+        render_message, report, sarif,
+    },
     replay::{conclude_replayed, record, refusal},
     runs,
     secrets::Secrets,
@@ -35,7 +38,8 @@ Usage: whydunit npm [folder] [options]
 Options:
   --allow-downloads               record the public files an install asks for, then replay them
   --allow-downloads-from <hosts>  the same, but only from these hosts (a.com,b.com)
-  --check-imports                 also load each direct dependency after the install, and watch what its code does
+  --check-imports                 also load the main file of each direct dependency after the install, and watch what
+                                  its code does (compare leaves this part out)
   --baseline <file>               compare with an accepted --json result
   --fail-on-findings              exit with 1 for findings, untested cases or doubts (only new ones with a baseline or compare)
   --report <file.html>            save a self-contained HTML report
@@ -79,7 +83,7 @@ fn main() -> ExitCode {
             if error.to_string() == USAGE {
                 eprintln!("{USAGE}");
             } else {
-                eprintln!("{}", printable(&format!("{error:#}")));
+                eprintln!("{}", render_message(&format!("{error:#}")));
             }
             ExitCode::from(2)
         }
@@ -274,7 +278,7 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
     if let Some(imports) = imports {
         print!("\nWHEN IMPORTED\n\n{}", render_imports(imports, failed.is_some()));
     } else if failed.is_none() {
-        println!("{NOT_IMPORTED} Add --check-imports to check it.");
+        println!("{NOT_IMPORTED} On the command line, --check-imports loads the main file of each direct dependency.");
     }
     if unmatched {
         println!("The baseline has results for imported packages, which this run did not check.");
@@ -303,9 +307,7 @@ fn compare_results(options: &CompareOptions) -> anyhow::Result<bool> {
         save(json, &changes)?;
     }
     print!("{}", render_changes(&changes));
-    if before.imports.is_some() || after.imports.is_some() {
-        println!("What packages do when imported is not compared here.");
-    }
+    println!("{COMPARES_INSTALLS}");
     if changes.stopped() {
         bail!("an investigation did not finish, so this comparison is incomplete");
     }

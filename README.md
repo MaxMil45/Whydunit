@@ -52,13 +52,13 @@ whether it is missing, stopped or refusing access, when that is certain. Long st
 current stage and the time so far.
 
 The project needs a `package-lock.json`. Only that file and `package.json` are copied into the
-container. Your source code, `.env` and `.npmrc` are not.
+container. Your source code, `.env` and `.npmrc` are not. Lockfiles from pnpm, Yarn and Bun are not read.
 
 | Option | Effect |
 |---|---|
 | `--allow-downloads` | Records the public files an install asks for, then replays them offline |
 | `--allow-downloads-from <hosts>` | The same, but only from these hosts, such as `github.com,cdn.example.com` |
-| `--check-imports` | Also loads each direct dependency after the install and watches its code. [Off by default](docs/import-check.md), as it adds at least 15 runs |
+| `--check-imports` | Also loads the main file of each direct dependency after the install and watches its code. `compare` and the GitHub Action do not cover this. [Off by default](docs/import-check.md), as it adds at least 15 runs |
 | `--baseline <file>` | Compares this run with an accepted JSON result |
 | `--fail-on-findings` | Exits with 1 for findings, untested cases or doubts, only new ones with a baseline |
 | `--report <file.html>` | Saves a self-contained report you can share or print |
@@ -74,6 +74,10 @@ a network itself. Nothing is downloaded unless you ask.
 A replay is not the real thing. If a server sends something different the second time, an address is
 new every time, or something stops happening once downloads work, the report says `UNRESOLVED` and
 why, and `--fail-on-findings` fails. [How it works, and how to fool it](docs/replayed-downloads.md).
+
+If the install itself fails, no cause can be tested. The end of npm's own output is shown under
+`Output from the install (not a Whydunit verdict)`, with a `|` before each line. A package can write
+anything there.
 
 If an offline install fails, check the suggested hosts before retrying. The suggested command keeps
 the options you gave. If the command shows
@@ -117,7 +121,8 @@ If fake secrets affected what was sent to a contact, and the old result did not 
 first under a warning. It says `CAUSE NOT PROVEN` when no package could be shown to be behind it.
 Reports list such contacts first too.
 
-`compare` only reads the two files, so it needs no Docker and runs no package code. Add
+`compare` covers installs only. It leaves out what `--check-imports` found, even if both results hold it.
+It only reads the two files, so it needs no Docker and runs no package code. Add
 `--json <file>` for the full comparison. Add `--fail-on-findings` to exit with 1 when something new
 needs attention, by the same rules as with `--baseline`. Without it, differences alone exit with 0.
 The comparison lists contacts, files, install scripts, changes to the files those scripts name
@@ -155,6 +160,7 @@ lists new, changed and gone findings first. When a cause changed version at the 
 install path, the summary shows both versions. The timing alone cannot explain the change.
 Omit `baseline` to check everything.
 Downloads during install stay offline unless you set `allow-downloads-from` to approved hosts.
+The action checks the install only. It has no input for `--check-imports`.
 Review changes to the baseline as carefully as changes to the workflow. Pin the action to a
 reviewed commit for production use.
 
@@ -271,6 +277,7 @@ It names who did it, and does not cut false alarms. Eleven installs failed witho
   waits for one particular day, for a later date, or for someone else's name is still missed. So is
   code that needs a mix that was not tried, such as `CI` set and a later date.
   [What else is missed](docs/date-and-username.md#what-is-still-missed).
+- Contacts over UDP or straight to an IP address are shown, but [what was sent is not read](docs/unusual-ports.md#what-is-still-missed).
 - Code can detect that it is being watched and behave itself.
 - The project's own scripts are not run. Code that runs when a package is imported is checked only with
   `--check-imports`, and only for the main file of each direct dependency.

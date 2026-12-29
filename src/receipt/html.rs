@@ -6,6 +6,11 @@ fn escape(value: &str) -> String {
         .replace('"', "&quot;").replace('\'', "&#39;")
 }
 
+/// The same lines as in the terminal, with output from npm or Docker marked.
+fn message_lines(message: &str) -> String {
+    render_message(message).lines().map(escape).collect::<Vec<_>>().join("<br>")
+}
+
 fn since_baseline(page: &mut String, comparison: Option<&Comparison>) {
     if let Some(diff) = comparison {
         page.push_str("<h2>Since the baseline</h2><ul>");
@@ -58,7 +63,7 @@ fn import_section(page: &mut String, imports: &Imports, stopped: bool) {
     since_baseline(page, imports.comparison.as_ref());
     articles(page, &imports.packages, found, imports.comparison.as_ref());
     if let Some(reason) = &found.untested {
-        write!(page, "<h2>Not tested on import</h2><p>{}</p>", escape(reason)).unwrap();
+        write!(page, "<h2>Not tested on import</h2><p>{}</p>", message_lines(reason)).unwrap();
     }
     let skipped = not_checked(imports);
     if !skipped.is_empty() {
@@ -95,10 +100,10 @@ pub fn report(
     since_baseline(&mut page, comparison);
     articles(&mut page, packages, conclusions, comparison);
     if let Some(message) = error {
-        write!(page, "<h2>Where the investigation stopped</h2><p>{}</p>", escape(message)).unwrap();
+        write!(page, "<h2>Where the investigation stopped</h2><p>{}</p>", message_lines(message)).unwrap();
     }
     if let Some(reason) = &conclusions.untested {
-        write!(page, "<h2>Not tested</h2><p>{}</p>", escape(reason)).unwrap();
+        write!(page, "<h2>Not tested</h2><p>{}</p>", message_lines(reason)).unwrap();
     }
     if !conclusions.unsettled.is_empty() {
         write!(page, "<h2>Unresolved</h2><p>{UNSETTLED}</p><ul>").unwrap();
@@ -122,7 +127,8 @@ pub fn report(
         Some(imports) => import_section(&mut page, imports, error.is_some()),
         None => write!(page, "<p>{NOT_IMPORTED}</p>").unwrap(),
     }
-    write!(page, "<footer><h2>Limits</h2><p>{LIMITS}</p></footer></main></body></html>").unwrap();
+    let limits = if error.is_some() || imports.is_some() { LIMITS } else { limits(packages) };
+    write!(page, "<footer><h2>Limits</h2><p>{limits}</p></footer></main></body></html>").unwrap();
     page
 }
 
@@ -149,7 +155,9 @@ mod tests {
         let page = report(&packages, &conclusions, Some(attack), &downloads, Some(attack), None, None);
         assert!(page.contains("INCOMPLETE INVESTIGATION"));
         assert!(page.contains("Unavailable for &lt;script&gt;"));
-        assert_eq!(page.matches(r"&lt;script&gt;&quot;&amp;&#39;\u{1b}\n\u{202e}\u{2066}").count(), 11);
+        assert_eq!(page.matches(r"&lt;script&gt;&quot;&amp;&#39;\u{1b}\n\u{202e}\u{2066}").count(), 9);
+        // Where it stopped and what was not tested are laid out in lines.
+        assert_eq!(page.matches(r"<p>&lt;script&gt;&quot;&amp;&#39;\u{1b}<br>  | \u{202e}\u{2066}</p>").count(), 2);
         assert!(!page.contains(['\u{1b}', '\u{202e}', '\u{2066}']));
         assert!(!page.contains("<script") && !page.contains("href=") && !page.contains("src="));
     }
