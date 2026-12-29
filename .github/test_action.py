@@ -156,6 +156,15 @@ class ActionTests(unittest.TestCase):
             self.assertIn("missing lockfile", written)
             self.assertIn("active=false", gh_output.read_text(encoding="utf-8"))
 
+            # A failure after a clean result was saved is still a failure.
+            (folder / "result.json").write_text(json.dumps({"error": None}), encoding="utf-8")
+            (folder / "stderr").write_text("could not write report.html", encoding="utf-8")
+            job_summary.write_text("", encoding="utf-8")
+            subprocess.run([sys.executable, str(script), str(folder), "2"], check=True, env=env)
+            late = html.unescape(job_summary.read_text(encoding="utf-8"))
+            self.assertIn("Investigation incomplete", late)
+            self.assertIn("could not write report.html", late)
+
             # When result.json does not exist on exit 2, stderr gives the reason.
             (folder / "result.json").unlink()
             (folder / "stderr").write_text("Unknown option: --nope", encoding="utf-8")

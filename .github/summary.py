@@ -167,6 +167,9 @@ if __name__ == "__main__":
             result = json.loads(result_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             result = None
+        # The result was saved, but the run failed after it. It must not read as a finished check.
+        if result is not None and result.get("error") is None:
+            result = None
     with (folder / "receipt").open(encoding="utf-8") as receipt:
         stderr_text = "" if result is not None and result.get("error") else read_tail(folder / "stderr")
         body, active = summary(result, receipt.read(60001), stderr_text)

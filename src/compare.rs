@@ -180,7 +180,8 @@ fn import_side<'a>(side: &'a Baseline, imports: &'a Imports) -> Side<'a> {
     Side {
         error: side.error.as_deref(),
         conclusions: &imports.conclusions,
-        downloads: 0,
+        // What was replayed during the install can change the code that is loaded later.
+        downloads: side.downloads.len(),
         not_checked: Some(&imports.not_checked),
     }
 }
@@ -241,8 +242,8 @@ fn compare_imports<'a>(
 ) -> ImportChanges<'a> {
     let (old_side, new_side) = (import_side(old_result, old), import_side(new_result, new));
     ImportChanges {
-        gaps: import_gaps("old", old_result.error.as_deref(), old)
-            .chain(import_gaps("new", new_result.error.as_deref(), new))
+        gaps: import_gaps("old", old_result, old)
+            .chain(import_gaps("new", new_result, new))
             .collect(),
         packages: changed_packages(&old.packages, &new.packages),
         not_checked: both(&old.not_checked, &new.not_checked)
@@ -259,10 +260,16 @@ fn compare_imports<'a>(
 
 fn import_gaps<'a>(
     name: &'a str,
-    error: Option<&'a str>,
+    side: &'a Baseline,
     imports: &'a Imports,
 ) -> impl Iterator<Item = String> + 'a {
-    let stopped = error.map(|e| format!("The {name} investigation stopped early: {e}"));
+    let stopped = side
+        .error
+        .as_ref()
+        .map(|e| format!("The {name} investigation stopped early: {e}"));
+    let replayed = (!side.downloads.is_empty()).then(|| {
+        format!("The {name} install replayed downloads, which can change the code that is loaded")
+    });
     let untested = imports
         .conclusions
         .untested
@@ -292,7 +299,7 @@ fn import_gaps<'a>(
         .unsettled
         .iter()
         .map(move |doubt| format!("The {name} import result is unresolved: {doubt}"));
-    [stopped, untested, not_loaded]
+    [stopped, untested, replayed, not_loaded]
         .into_iter()
         .flatten()
         .chain(doubts)
@@ -1142,6 +1149,21 @@ mod tests {
         let text = render_changes(&changes);
         assert!(text.contains("The new investigation stopped early"), "{text}");
         assert!(!text.contains("GONE  CONTACTS  imp.test"), "{text}");
+    }
+
+    #[test]
+    fn imports_after_replayed_downloads_are_unsure() {
+        let mut old = result("1.0.0", "1.0.0", &[]);
+        old["imports"] = import_result(&[("alpha", "1.0.0")], &[], &[]);
+        let mut new = old.clone();
+        new["imports"] = import_result(&[("alpha", "1.0.0")], &[contact("imp.test", "alpha")], &[]);
+        new["downloads"] = json!(["https://x.test/a"]);
+        for (a, b) in [(&old, &new), (&new, &old)] {
+            let text = render_changes(&compare(&load(a), &load(b)));
+            let imported = text.split("\nWHEN IMPORTED\n").nth(1).unwrap();
+            assert!(imported.contains("install replayed downloads") && imported.contains("UNSURE:"), "{text}");
+            assert!(!imported.contains("NEW  CONTACTS") && !imported.contains("GONE  CONTACTS"), "{text}");
+        }
     }
 
     #[test]
