@@ -24,6 +24,7 @@ class ActionTests(unittest.TestCase):
         body, active = summary(result, "")
         self.assertTrue(active)
         self.assertIn("1 new, 1 changed, 1 gone", body)
+        self.assertIn("Only the install was checked", body)
         self.assertEqual(body.count("changed at the same time (1 → 2)"), 2)
         self.assertIn("Fake secrets affected", body)
         self.assertNotIn("unrelated", body)

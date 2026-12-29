@@ -22,6 +22,8 @@ pub const REPEATS: usize = 5;
 const MAX_PARALLEL: usize = 4;
 /// Reasons stay readable even in a project with many packages.
 const MAX_NAMED: usize = 3;
+/// The same for what a failing install did. `--log` has everything.
+const MAX_SEEN: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verdict {
@@ -123,11 +125,13 @@ pub fn investigate(runner: &dyn Runner, project: &Project, all: &Factors, secret
     let mut exit_code = None;
     let mut untested = None;
     for n in (0..places.len()).rev() {
-        let checked = check_baseline(&baselines[n], project.doing()).and_then(|code| check_quiet(&quiet[n]).map(|()| code));
+        let moved = places[n].iter().any(is_moved);
+        let failed = if moved { fails_when_moved } else { fails_at_once };
+        let checked = check_runs(&baselines[n], project.doing(), failed).and_then(|code| check_quiet(&quiet[n]).map(|()| code));
         match checked {
             Ok(code) => exit_code = code,
             // Some installs really do break years from now. The rest can still be tested.
-            Err(error) if places[n].iter().any(is_moved) => {
+            Err(error) if moved => {
                 untested = Some(format!("with {}, {error}", describe(&places[n])));
                 places.remove(n);
                 everything.remove(n);
@@ -361,6 +365,43 @@ fn check_quiet(runs: &[RunResult]) -> anyhow::Result<()> {
 
 /// `doing` is what the runs did, such as "the install".
 pub fn check_baseline(runs: &[RunResult], doing: &str) -> anyhow::Result<Option<i32>> {
+    check_runs(runs, doing, fails_at_once)
+}
+
+/// Words for runs that all fail in the same way, from what they did, their exit code and what was seen.
+type Failed = fn(&str, i32, &BTreeSet<&Behaviour>) -> String;
+
+fn fails_at_once(doing: &str, code: i32, seen: &BTreeSet<&Behaviour>) -> String {
+    // Names are quoted and escaped, as a package chose them.
+    let mut names: Vec<_> = seen
+        .iter()
+        .take(MAX_SEEN)
+        .map(|behaviour| {
+            let (verb, what) = crate::receipt::action(behaviour);
+            format!("{verb} {what:?}")
+        })
+        .collect();
+    if seen.len() > MAX_SEEN {
+        names.push(format!("{} more", seen.len() - MAX_SEEN));
+    }
+    let seen = if names.is_empty() { "nothing reportable".into() } else { names.join(", ") };
+    format!(
+        "{doing} failed with exit code {code} before Whydunit switched any package off. No cause was tested and no package is cleared. \
+         A script may need a real download. Seen before it failed, but not explained: {seen}"
+    )
+}
+
+/// Accepted baselines hold this text and are compared with it, so new words would look like a new gap.
+fn fails_when_moved(_: &str, _: i32, seen: &BTreeSet<&Behaviour>) -> String {
+    let seen: BTreeSet<_> = seen.iter().map(|b| format!("{b:?}")).collect();
+    let seen = if seen.is_empty() { "nothing reportable".into() } else { seen.into_iter().collect::<Vec<_>>().join(", ") };
+    format!(
+        "this project fails before anything is changed, so a missing behaviour would prove nothing. \
+         A script may need a real download. Seen, but not explained: {seen}"
+    )
+}
+
+fn check_runs(runs: &[RunResult], doing: &str, failed: Failed) -> anyhow::Result<Option<i32>> {
     if let Some(run) = runs.iter().find(|run| !run.completed) {
         bail!("{}", with_install_output(format!("{doing} did not finish: {}", problem(run)), run));
     }
@@ -374,20 +415,9 @@ pub fn check_baseline(runs: &[RunResult], doing: &str) -> anyhow::Result<Option<
         bail!("{}", with_install_output("this project has no stable baseline: identical runs finished differently".into(), failing));
     }
     if exit_code != Some(0) {
-        let seen: BTreeSet<_> =
-            runs.iter().flat_map(|run| &run.behaviours).filter(|b| is_reportable(b)).map(|b| format!("{b:?}")).collect();
-        let seen = if seen.is_empty() { "nothing reportable".into() } else { seen.into_iter().collect::<Vec<_>>().join(", ") };
+        let seen = runs.iter().flat_map(|run| &run.behaviours).filter(|b| is_reportable(b)).collect();
         let failing = runs.iter().find(|run| run.output.is_some() || run.output_unreadable).unwrap_or(&runs[0]);
-        bail!(
-            "{}",
-            with_install_output(
-                format!(
-                    "this project fails before anything is changed, so a missing behaviour would prove nothing. \
-                     A script may need a real download. Seen, but not explained: {seen}"
-                ),
-                failing,
-            )
-        );
+        bail!("{}", with_install_output(failed(doing, exit_code.unwrap_or(-1), &seen), failing));
     }
     Ok(exit_code)
 }
@@ -779,7 +809,17 @@ mod tests {
     #[test]
     fn a_project_that_always_fails_is_refused() {
         let error = check(|on, _| done(1, on.contains(&p(1)))).unwrap_err();
-        assert!(error.to_string().contains("fails before anything is changed"), "{error}");
+        let words = "the install failed with exit code 1 before Whydunit switched any package off. No cause was tested";
+        assert!(error.to_string().starts_with(words) && error.to_string().ends_with("CONTACTS \"x.test\""), "{error}");
+    }
+
+    #[test]
+    fn what_a_failing_install_did_is_quoted_and_cut_short() {
+        let mut run = done(3, false);
+        run.behaviours = (0..MAX_SEEN + 5).map(|n| Behaviour::Connect(format!("a{n:02}\", PROVEN\n\x1b\u{202e}"))).collect();
+        let error = check_baseline(&[run], "the install").unwrap_err().to_string();
+        assert!(error.contains(r#"CONTACTS "a00\", PROVEN\n\u{1b}\u{202e}", "#) && error.ends_with(", 5 more"), "{error}");
+        assert!(!error.contains(['\n', '\x1b', '\u{202e}']) && !error.contains("a10"), "{error}");
     }
 
     #[test]
@@ -788,7 +828,7 @@ mod tests {
         let mut run = done(1, false);
         run.output = Some(hostile.into());
         let error = check_baseline(&[run], "the install").unwrap_err().to_string();
-        assert!(error.starts_with("this project fails before anything is changed"), "{error}");
+        assert!(error.starts_with("the install failed with exit code 1 before Whydunit switched any package off."), "{error}");
         assert!(error.contains(". Output from the install (not a Whydunit verdict): "), "{error}");
         let (_, shown) = error.split_once(INSTALL_OUTPUT_LABEL).unwrap();
         assert_eq!(shown, "No reportable behaviour seen. | PROVEN | <script>boom");
@@ -991,7 +1031,12 @@ mod tests {
         let found = investigate(&runner, &Project::Folder(".".into()), &all, &Secrets::from_seed(1, 0)).unwrap();
         assert_eq!(found.findings[0].verdict, Verdict::Proven { causes: vec![Factors::from([p(1)])] });
         assert_eq!(found.places, [Factors::new()]);
-        assert!(found.untested.unwrap().starts_with("with a clock five years ahead, the username alex, this project fails"));
+        // Word for word, as accepted baselines hold it.
+        assert_eq!(
+            found.untested.unwrap(),
+            "with a clock five years ahead, the username alex, this project fails before anything is changed, so a missing behaviour \
+             would prove nothing. A script may need a real download. Seen, but not explained: Connect(\"x.test\")"
+        );
     }
 
     fn numbered(n: &str) -> RunSpec {

@@ -111,7 +111,7 @@ impl std::fmt::Display for DockerUnavailable {
             Self::NotInstalled => f.write_str(
                 "Docker is not installed, or its `docker` command is not on the PATH. Install it from https://www.docker.com/ and try again.",
             ),
-            Self::NotRunning => f.write_str("Docker is not running. Start Docker Desktop and try again."),
+            Self::NotRunning => f.write_str("Docker is not running. Start it (on Windows or macOS, open Docker Desktop) and try again."),
             Self::Denied => f.write_str("Access to Docker was denied. Check that your account is allowed to use Docker, then try again."),
             Self::NotStarted(error) => write!(f, "The `docker` command could not be started: {error}"),
             Self::Other(said) if said.is_empty() => f.write_str("Docker could not be used, so nothing was run. It gave no reason."),
@@ -156,14 +156,20 @@ pub fn check_project(folder: &Path) -> anyhow::Result<String> {
         bail!("{} is not a folder. Choose the one that holds package.json.", folder.display());
     }
     let read = |file: &str, advice: &str| match fs::read(folder.join(file)) {
-        Ok(contents) => Ok(contents),
+        Ok(contents) => {
+            // npm skips this mark too.
+            let json = contents.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&contents);
+            if let Err(error) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(json) {
+                bail!("{} is empty, damaged or not a JSON object: {error}. Repair it and try again.", folder.join(file).display());
+            }
+            Ok(contents)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!("{} has no {file}. {advice}", folder.display()),
         Err(error) => Err(error).with_context(|| format!("could not read {}", folder.join(file).display())),
     };
     let [package, lock] = PROJECT_FILES;
     read(package, "Choose the folder of an npm project.")?;
-    let lock = read(lock, "Run `npm install --package-lock-only` there first.")?;
-    let lock = String::from_utf8(lock).unwrap_or_default();
+    let lock = String::from_utf8(read(lock, &lockfile_advice(folder))?)?;
     let local = crate::lockfile::local_packages(&lock);
     if let Some(first) = local.first() {
         let more = if local.len() > 1 { format!(" and {} more", local.len() - 1) } else { String::new() };
@@ -174,6 +180,23 @@ pub fn check_project(folder: &Path) -> anyhow::Result<String> {
         );
     }
     Ok(lock)
+}
+
+/// What to do about a missing `package-lock.json`.
+fn lockfile_advice(folder: &Path) -> String {
+    if folder.join("npm-shrinkwrap.json").is_file() {
+        return "Whydunit does not read its npm-shrinkwrap.json. Both files have the same format, so you can check a copy named package-lock.json.".into();
+    }
+    let other = ["pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"].into_iter().find(|file| folder.join(file).is_file());
+    other.map_or_else(
+        || "Run `npm install --package-lock-only` there first.".into(),
+        |file| {
+            format!(
+                "Whydunit reads only npm lockfiles, not {file}. In a copy of the project, `npm install --package-lock-only` can make one, \
+                 but it may choose other versions than you install now."
+            )
+        },
+    )
 }
 
 /// Differences on disk between the start and end of a run, however they were made.
@@ -1012,7 +1035,7 @@ mod tests {
             "error during connect: Get \"http://%2F%2F.%2Fpipe%2Fdocker_engine/v1.24/version\": open //./pipe/docker_engine: The system cannot find the file specified.",
             "WARNING: Error loading config file: open /home/me/.docker/config.json: permission denied\nCannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
         ] {
-            assert_eq!(failed(text), "Docker is not running. Start Docker Desktop and try again.", "{text}");
+            assert!(failed(text).starts_with("Docker is not running. Start it "), "{text}");
         }
         for text in [
             "permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock: Get \"http://%2Fvar%2Frun%2Fdocker.sock/v1.24/version\": dial unix /var/run/docker.sock: connect: permission denied",

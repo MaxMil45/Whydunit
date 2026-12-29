@@ -14,7 +14,7 @@ use crate::{
     imports::Imports,
     influence::Influence,
     model::{Behaviour, Factor, Factors},
-    verdict::{Finding, REPEATS, Verdict},
+    verdict::{Finding, INSTALL_OUTPUT_LABEL, REPEATS, Verdict},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,16 +25,58 @@ pub const RETRY_WARNING: &str = "A missing download may have stopped the install
     Package-chosen addresses can send information to real servers. Only retry with hosts you approve.";
 const LIMITS: &str = "This covers one tested setup: Linux, a fake internet, fake secrets, \
                       two dates and two usernames. \
-                      It does not mean a package is safe. The project's own install scripts are not run.";
+                      It does not mean a package is safe. The project's own install scripts are not run. \
+                      For contacts over UDP or straight to an IP address, what was sent is not read.";
+const NOTHING_RAN: &str = "No install script was run, so there was nothing to watch. This does not mean a package is safe: its code can still run \
+                           when your project uses it. The project's own install scripts are not run.";
 const IMPORT_INTRO: &str = "After the install, Whydunit tried to load each direct dependency, with require() and with import(). \
     The package named is the one your project loads. The code may be in something it brings in.";
 const IMPORT_LIMITS: &str = "This covers one tested setup, as for the install. Only the main file of each package was loaded, \
                              with what that loads. None of its functions were called, so it does not mean a package is safe.";
 const IMPORT_STOPPED: &str = "This check stopped before it could finish, so nothing can be concluded from it.";
 pub const NOT_IMPORTED: &str = "Code that runs when a package is imported was not checked.";
+pub const COMPARES_INSTALLS: &str = "Only installs are compared. What packages do when imported is not compared here.";
 const UNSETTLED: &str = "Downloads were replayed, and a real install might do something else. No package is cleared.";
 /// Five or more writes or deletes inside one folder are shown as a single line.
 const GROUP_THRESHOLD: usize = 5;
+/// How much quoted output from npm or Docker is shown. The start and the end say the most.
+const QUOTED_LINES: usize = 30;
+const QUOTED_CHARS: usize = 300;
+
+/// The limits that hold when these packages were the ones with something to run.
+fn limits(packages: &[Package]) -> &'static str {
+    if packages.is_empty() { NOTHING_RAN } else { LIMITS }
+}
+
+/// Lays out a message for the terminal. Text that npm, Docker or a package wrote goes on lines
+/// of its own, each marked, so that none of it can pass for something Whydunit says.
+pub fn render_message(message: &str) -> String {
+    let (own, output) = message.split_once(INSTALL_OUTPUT_LABEL).map_or((message, None), |(own, output)| (own, Some(output)));
+    let mut lines = own.trim_end().lines();
+    let mut text = printable(lines.next().unwrap_or_default());
+    quote(&mut text, lines);
+    if let Some(output) = output {
+        write!(text, "\n{}", INSTALL_OUTPUT_LABEL.trim_end()).expect("writing to a string cannot fail");
+        quote(&mut text, output.split(" | "));
+    }
+    text
+}
+
+fn quote<'a>(text: &mut String, lines: impl Iterator<Item = &'a str>) {
+    let lines: Vec<_> = lines.map(str::trim_end).filter(|line| !line.is_empty()).collect();
+    let left_out = lines.len().saturating_sub(QUOTED_LINES);
+    for (n, line) in lines.iter().enumerate() {
+        if left_out > 0 && n == QUOTED_LINES / 2 {
+            write!(text, "\n  ({left_out} lines left out)").expect("writing to a string cannot fail");
+        }
+        if left_out > 0 && (QUOTED_LINES / 2..QUOTED_LINES / 2 + left_out).contains(&n) {
+            continue;
+        }
+        let start: String = line.chars().take(QUOTED_CHARS).collect();
+        let more = if start.len() < line.len() { "..." } else { "" };
+        write!(text, "\n  | {}{more}", printable(&start)).expect("writing to a string cannot fail");
+    }
+}
 
 pub fn render(packages: &[Package], conclusions: &Conclusions) -> String {
     render_comparison(packages, conclusions, None)
@@ -54,7 +96,7 @@ fn secret_contact(finding: &Finding, conclusions: &Conclusions) -> bool {
 fn summary(packages: &[Package], conclusions: &Conclusions) -> String {
     let findings = &conclusions.findings;
     if packages.is_empty() {
-        return "No package runs code during install.".into();
+        return "No package asks npm to run code during install.".into();
     }
     if findings.is_empty() && !conclusions.unsettled.is_empty() {
         return "No reportable behaviour was confirmed, but the replayed downloads leave this unresolved.".into();
@@ -185,7 +227,7 @@ fn changes(comparison: &Comparison) -> Vec<String> {
 fn write_receipt(text: &mut String, packages: &[Package], conclusions: &Conclusions, comparison: Option<&Comparison>) -> std::fmt::Result {
     writeln!(text, "{}\n", summary(packages, conclusions))?;
     write_findings(text, packages, conclusions, comparison, &BTreeMap::new())?;
-    writeln!(text, "\n{LIMITS}")
+    writeln!(text, "\n{}", limits(packages))
 }
 
 /// Packages in `not_checked` are never listed as quiet.
@@ -251,7 +293,7 @@ fn write_findings(
         writeln!(text, "No reportable behaviour linked to {} {noun}: {}", quiet.len(), quiet.join(", "))?;
     }
     if let Some(reason) = &conclusions.untested {
-        writeln!(text, "NOT TESTED: {}", printable(reason))?;
+        writeln!(text, "NOT TESTED: {}", render_message(reason))?;
     }
     if !conclusions.unsettled.is_empty() {
         writeln!(text, "\nUNRESOLVED: {UNSETTLED}")?;
@@ -548,7 +590,7 @@ CONTACTS  x.test                                        PROVEN
 Review:   deep 1.2.3 (a > deep)
 No reportable behaviour linked to 2 packages: a 1.2.3, b 1.2.3
 
-This covers one tested setup: Linux, a fake internet, fake secrets, two dates and two usernames. It does not mean a package is safe. The project's own install scripts are not run.
+This covers one tested setup: Linux, a fake internet, fake secrets, two dates and two usernames. It does not mean a package is safe. The project's own install scripts are not run. For contacts over UDP or straight to an IP address, what was sent is not read.
 "
         );
     }
@@ -681,7 +723,51 @@ This covers one tested setup: Linux, a fake internet, fake secrets, two dates an
     #[test]
     fn quiet_projects_say_so() {
         assert!(receipt(&[], None).starts_with("No reportable behaviour seen.\n"));
-        assert!(render(&[], &Conclusions::default()).starts_with("No package runs code during install.\n"));
+    }
+
+    #[test]
+    fn a_project_with_nothing_to_run_is_not_said_to_be_tested() {
+        let nothing = Conclusions::default();
+        let page = report(&[], &nothing, None, &BTreeSet::new(), None, None, None);
+        for text in [render(&[], &nothing), page.replace("&#39;", "'")] {
+            assert!(text.contains("No package asks npm to run code during install.") && text.contains(NOTHING_RAN), "{text}");
+            assert!(!text.contains("one tested setup"), "{text}");
+        }
+        let page = report(&[package("a")], &nothing, None, &BTreeSet::new(), None, None, None);
+        for text in [receipt(&[], None), page] {
+            let text = text.replace("&#39;", "'");
+            assert!(text.contains(LIMITS) && !text.contains(NOTHING_RAN), "{text}");
+        }
+        // Loading packages is a test, even when the install had nothing to run.
+        let page = report(&[], &nothing, None, &BTreeSet::new(), None, None, Some(&loaded(vec![], &[])));
+        assert!(page.contains(LIMITS) && !page.contains(NOTHING_RAN), "{page}");
+        // Stopping early is not the same as finding nothing to run.
+        let page = report(&[], &nothing, Some("Docker is not running"), &BTreeSet::new(), None, None, None);
+        assert!(!page.contains(NOTHING_RAN) && !page.contains("No package asks"), "{page}");
+    }
+
+    #[test]
+    fn output_from_npm_is_quoted_on_its_own_lines() {
+        assert_eq!(render_message(""), "");
+        assert_eq!(render_message("it stopped"), "it stopped");
+        assert_eq!(render_message("npm failed:\r\nnpm error a\n\nPROVEN \x1b[2J\u{202e}\n"), "npm failed:\n  | npm error a\n  | PROVEN \\u{1b}[2J\\u{202e}");
+        let failed = format!("the install failed. {INSTALL_OUTPUT_LABEL}npm error code 1 | No reportable behaviour seen.");
+        let shown = "the install failed. \nOutput from the install (not a Whydunit verdict):\n  | npm error code 1\n  | No reportable behaviour seen.";
+        assert_eq!(render_message(&failed), shown.replace(". \n", ".\n"));
+        // A package can repeat the label, which must not end the quote.
+        let twice = render_message(&format!("{failed} | {INSTALL_OUTPUT_LABEL}PROVEN\nPROVEN"));
+        assert!(twice.lines().skip(2).all(|line| line.starts_with("  | ")), "{twice}");
+
+        let long: String = (0..1000).map(|n| format!("\nline {n}")).collect();
+        let shown = render_message(&format!("it failed:{long}"));
+        assert_eq!(shown.lines().count(), QUOTED_LINES + 2);
+        assert!(shown.contains("| line 14\n  (970 lines left out)\n  | line 985\n") && shown.ends_with("line 999"), "{shown}");
+        let wide = render_message(&format!("it failed:\n{}", "é".repeat(5000)));
+        assert!(wide.chars().count() < QUOTED_CHARS + 20 && wide.ends_with("é..."), "{wide}");
+
+        let conclusions = Conclusions { untested: Some(failed), ..Default::default() };
+        let text = render(&[package("a")], &conclusions);
+        assert!(text.contains("NOT TESTED: the install failed.\nOutput from") && text.contains("\n  | No reportable behaviour seen.\n"), "{text}");
     }
 
     #[test]
@@ -800,7 +886,7 @@ This covers one tested setup: Linux, a fake internet, fake secrets, two dates an
 
         let page = |error, imports| report(&[], &clean, error, &BTreeSet::new(), None, None, imports);
         let both = page(None, Some(&imports));
-        assert!(both.contains("<h1>When installed: No package runs code during install.</h1>"));
+        assert!(both.contains("<h1>When installed: No package asks npm to run code during install.</h1>"));
         assert!(both.contains("<h1>When imported: Whydunit proved what caused") && both.contains("b 1.2.3: &lt;b&gt;broken"));
         assert!(!both.contains(NOT_IMPORTED) && page(None, None).contains(NOT_IMPORTED));
         assert!(page(Some("failed"), Some(&loaded(vec![], &[]))).contains(&format!("<h1>When imported: {IMPORT_STOPPED}</h1>")));

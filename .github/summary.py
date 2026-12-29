@@ -64,6 +64,8 @@ def changes(result):
                         seen.add(path)
                         yield f"    {visible(path)} changed at the same time ({visible(before[path])} → {visible(versions[path])})"
     yield f"\n{len(diff['unchanged'])} unchanged. See the HTML report for conditions and evidence."
+    if not result.get("imports"):
+        yield "Only the install was checked, not code that runs when a package is imported."
 
 
 def summary(result, receipt):
