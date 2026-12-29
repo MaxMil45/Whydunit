@@ -10,6 +10,9 @@ inputs:
   allow-downloads-from:
     description: Comma-separated hosts approved for real downloads during install
     default: ''
+  check-imports:
+    description: Also load the main file of each direct dependency after install and watch what its code does (adds at least 15 runs)
+    default: 'false'
   fail-on-findings:
     description: Fail for findings, untested cases or doubts, only new ones with a baseline
     default: 'true'
@@ -35,6 +38,7 @@ runs:
         FOLDER: ${{ inputs.folder }}
         BASELINE: ${{ inputs.baseline }}
         HOSTS: ${{ inputs.allow-downloads-from }}
+        CHECK_IMPORTS: ${{ inputs.check-imports }}
         FAIL: ${{ inputs.fail-on-findings }}
       run: |
         set -euo pipefail
@@ -49,6 +53,11 @@ runs:
         args=(npm "$FOLDER" --report "$out/report.html" --json "$out/result.json" --sarif "$out/report.sarif")
         if [[ -n "$BASELINE" ]]; then args+=(--baseline "$BASELINE"); fi
         if [[ -n "$HOSTS" ]]; then args+=(--allow-downloads-from "$HOSTS"); fi
+        case "$CHECK_IMPORTS" in
+          true) args+=(--check-imports) ;;
+          false) ;;
+          *) echo "check-imports must be true or false" >&2; exit 2 ;;
+        esac
         case "$FAIL" in
           true) args+=(--fail-on-findings) ;;
           false) ;;
@@ -61,8 +70,13 @@ runs:
         # Keep package output visible without treating it as runner commands.
         token=$(python3 -I -c 'import uuid; print(uuid.uuid4())')
         echo "::stop-commands::$token"
+        errpipe=$(mktemp -u "$out/stderr.XXXXXX")
+        mkfifo "$errpipe"
+        tee "$out/stderr" < "$errpipe" >&2 &
+        tee_pid=$!
         status=0
-        "$out/build/release/whydunit" "${args[@]}" | tee "$out/receipt" || status=$?
+        "$out/build/release/whydunit" "${args[@]}" 2>"$errpipe" | tee "$out/receipt" || status=$?
+        wait "$tee_pid" || true
         echo "::$token::"
 
         python3 -I "$GITHUB_ACTION_PATH/.github/summary.py" "$out" "$status"

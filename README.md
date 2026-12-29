@@ -58,7 +58,7 @@ container. Your source code, `.env` and `.npmrc` are not. Lockfiles from pnpm, Y
 |---|---|
 | `--allow-downloads` | Records the public files an install asks for, then replays them offline |
 | `--allow-downloads-from <hosts>` | The same, but only from these hosts, such as `github.com,cdn.example.com` |
-| `--check-imports` | Also loads the main file of each direct dependency after the install and watches its code. `compare` and the GitHub Action do not cover this. [Off by default](docs/import-check.md), as it adds at least 15 runs |
+| `--check-imports` | Also loads the main file of each direct dependency after the install and watches its code. [Off by default](docs/import-check.md), as it adds at least 15 runs |
 | `--baseline <file>` | Compares this run with an accepted JSON result |
 | `--fail-on-findings` | Exits with 1 for findings, untested cases or doubts, only new ones with a baseline |
 | `--report <file.html>` | Saves a self-contained report you can share or print |
@@ -121,10 +121,14 @@ If fake secrets affected what was sent to a contact, and the old result did not 
 first under a warning. It says `CAUSE NOT PROVEN` when no package could be shown to be behind it.
 Reports list such contacts first too.
 
-`compare` covers installs only. It leaves out what `--check-imports` found, even if both results hold it.
+When both saved results were run with `--check-imports`, `compare` also compares what happened on import
+and shows `WHEN INSTALLED` and `WHEN IMPORTED` apart, including direct dependencies that were added,
+removed or changed version and packages that did not load normally. When only one result or neither has
+import results, it says plainly that import behaviour was not compared.
 It only reads the two files, so it needs no Docker and runs no package code. Add
 `--json <file>` for the full comparison. Add `--fail-on-findings` to exit with 1 when something new
-needs attention, by the same rules as with `--baseline`. Without it, differences alone exit with 0.
+needs attention (including new import findings when both results checked imports), by the same rules
+as with `--baseline`. Without it, differences alone exit with 0.
 The comparison lists contacts, files, install scripts, changes to the files those scripts name
 (such as `install.js` in `node install.js`, but not what it loads), programs
 started in every run of some setup, and every dependency that differs in the lockfile. No cause
@@ -160,7 +164,10 @@ lists new, changed and gone findings first. When a cause changed version at the 
 install path, the summary shows both versions. The timing alone cannot explain the change.
 Omit `baseline` to check everything.
 Downloads during install stay offline unless you set `allow-downloads-from` to approved hosts.
-The action checks the install only. It has no input for `--check-imports`.
+Set `check-imports: 'true'` to also load the main file of each direct dependency after the install
+(off by default, as it adds at least 15 runs). When enabled, the import results appear in the job
+summary and in the HTML, JSON and SARIF outputs. If an investigation fails or stops early, the job
+summary shows the known reason when available.
 Review changes to the baseline as carefully as changes to the workflow. Pin the action to a
 reviewed commit for production use.
 

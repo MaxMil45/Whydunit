@@ -31,9 +31,16 @@ fn mistakes_with_the_folder_show_before_docker_is_needed() {
     let missing = dir.path().join("nope");
     let file = dir.path().join("package.json");
     let refused = |folder: &str, words: &str| {
-        let (code, message) = whydunit(&["npm", folder]);
-        assert_eq!(code, Some(2));
+        let out = Command::new(env!("CARGO_BIN_EXE_whydunit"))
+            .args(["npm", folder])
+            .env("PATH", NO_DOCKER)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let message = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2));
         assert!(message.contains(words) && !message.contains("Docker"), "{message}");
+        assert!(!stdout.contains("INCOMPLETE INVESTIGATION"), "unexpected stdout: {stdout}");
     };
     refused(missing.to_str().unwrap(), "does not exist");
     refused(file.to_str().unwrap(), "is not a folder");
@@ -68,16 +75,41 @@ fn mistakes_with_the_folder_show_before_docker_is_needed() {
     refused(folder, "has no package-lock.json. Whydunit does not read its npm-shrinkwrap.json.");
     std::fs::create_dir(&lock).unwrap();
     refused(folder, "could not read");
+    let missing_out = dir.path().join("should-not-exist.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_whydunit"))
+        .args(["npm", missing.to_str().unwrap(), "--json", missing_out.to_str().unwrap()])
+        .env("PATH", NO_DOCKER)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!missing_out.exists());
+    assert!(!String::from_utf8(out.stdout).unwrap().contains("INCOMPLETE INVESTIGATION"));
     std::fs::remove_file(&file).unwrap();
     refused(folder, "has no package.json");
 }
 
 #[test]
 fn explains_usage() {
-    for args in [&[][..], &["nope"], &["gate", "--only"], &["runs", "delete"], &["npm", "--json"], &["npm", "a", "b"], &["npm", "--nope"], &["compare", "a"], &["compare", "a", "--json"], &["compare", "a", "b", "--json", "--fail-on-findings"], &["compare", "a", "b", "c"]] {
+    for (args, detail) in [
+        (&[][..], "Usage: whydunit npm [folder]"),
+        (&["nope"], "Unknown command: nope"),
+        (&["gate", "--only"], "Option --only needs a scenario name."),
+        (&["runs", "delete"], "runs delete needs at least one folder name."),
+        (&["npm", "--json"], "Option --json needs a value."),
+        (&["npm", "a", "b"], "Unexpected argument: b"),
+        (&["npm", "--nope"], "Unknown option: --nope"),
+        (&["npm", "--bad\x1b[31m"], r"Unknown option: --bad\u{1b}[31m"),
+        (&["compare", "a"], "compare needs two saved JSON files"),
+        (&["compare", "a", "--json"], "Option --json needs a file path."),
+        (&["compare", "a", "b", "--json", "--fail-on-findings"], "Option --json needs a file path."),
+        (&["compare", "a", "b", "c"], "Unexpected argument: c"),
+        (&["compare", "a", "b", "--chck"], "Unknown option: --chck"),
+    ] {
         let (code, message) = whydunit(args);
         assert_eq!(code, Some(2));
         assert!(message.contains("Usage: whydunit npm [folder]"), "{message}");
+        assert!(message.contains(detail), "{args:?}: expected {detail:?} in {message:?}");
+        assert!(!message.contains('\x1b'), "{message}");
     }
 }
 
@@ -271,7 +303,7 @@ fn compare_can_fail_when_something_new_needs_attention() {
         assert!(code == Some(1) && text.contains("NEEDS ATTENTION") && text.contains("  CONTACTS  evil.test\n"), "{text}");
     }
     // Neither result looked at imports, so nobody should think that they were compared.
-    assert!(run(&["compare", &old, &old]).1.contains("What packages do when imported is not compared here."));
+    assert!(run(&["compare", &old, &old]).1.contains("Neither result checked what packages do when imported."));
     // What was there before, or has gone, is not new.
     assert_eq!(run(&["compare", &new, &new, "--fail-on-findings"]).0, Some(0));
     assert_eq!(run(&["compare", &new, &old, "--fail-on-findings"]).0, Some(0));
@@ -280,4 +312,41 @@ fn compare_can_fail_when_something_new_needs_attention() {
     std::fs::write(&new, untested.to_string()).unwrap();
     let (code, text) = run(&["compare", &old, &new, "--fail-on-findings"]);
     assert!(code == Some(1) && text.contains("NEEDS ATTENTION") && !text.contains('\u{1b}'), "{text}");
+}
+
+#[test]
+fn compare_handles_import_findings_and_missing_sides() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (old, new, single) = (path("old.json"), path("new.json"), path("single.json"));
+    let base = |imports: serde_json::Value| serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"), "error": null, "downloads": [], "findings": [],
+        "packages": [{"location": "a", "name": "a", "version": "1"}],
+        "influence": {}, "by_cause": {}, "untested": null, "depends_on": {},
+        "imports": imports
+    });
+    let clean_imp = serde_json::json!({
+        "packages": [{"location": "a", "name": "a", "version": "1"}],
+        "not_checked": {}, "findings": [], "influence": {}, "by_cause": {}, "untested": null, "depends_on": {}
+    });
+    let leak_imp = serde_json::json!({
+        "packages": [{"location": "a", "name": "a", "version": "1"}],
+        "not_checked": {},
+        "findings": [{"behaviour": {"Connect": "imp.test"}, "verdict": {"Proven": {"causes": [[{"Package": "a"}]]}}, "rewritten": []}],
+        "influence": {"imp.test": {"Influences": {"found": ["NPM_TOKEN"]}}},
+        "by_cause": {}, "untested": null, "depends_on": {}
+    });
+    std::fs::write(&single, base(serde_json::Value::Null).to_string()).unwrap();
+    std::fs::write(&old, base(clean_imp).to_string()).unwrap();
+    std::fs::write(&new, base(leak_imp).to_string()).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_whydunit")).args(args).env("PATH", "").output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let (code, text) = run(&["compare", &old, &new, "--fail-on-findings"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("WHEN IMPORTED") && text.contains("imp.test"), "{text}");
+    let (code, text) = run(&["compare", &single, &new, "--fail-on-findings"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("only the new result checked"), "{text}");
 }

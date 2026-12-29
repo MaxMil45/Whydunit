@@ -20,8 +20,15 @@ def describe(behaviour):
     return f"{kind}  {visible(target)}"
 
 
-def changes(result):
-    diff = result["comparison"]
+def escape(text):
+    # One HTML block, even across blank lines. No raw mentions or Markdown links.
+    escaped = html.escape(text, quote=False).translate(str.maketrans({c: f"&#{ord(c)};" for c in "\n\r@[]!:#\x60"}))
+    if len(escaped) > 60000:
+        escaped = escaped[:60000] + "… See the HTML report for more."
+    return escaped
+
+
+def diff_lines(result, diff):
     changed = diff["changed"]
     changed_keys = {key(b) for b in changed}
     new = [b for b in diff["new"] if key(b) not in changed_keys]
@@ -64,34 +71,108 @@ def changes(result):
                         seen.add(path)
                         yield f"    {visible(path)} changed at the same time ({visible(before[path])} → {visible(versions[path])})"
     yield f"\n{len(diff['unchanged'])} unchanged. See the HTML report for conditions and evidence."
-    if not result.get("imports"):
+
+
+def import_lines(imports):
+    yield "\nWhen imported"
+    if not imports["packages"]:
+        yield "This project has no direct dependencies, so nothing was loaded."
+        return
+    imp_diff = imports.get("comparison")
+    if imp_diff is not None:
+        yield from diff_lines(imports, imp_diff)
+    elif imports["findings"]:
+        for finding in imports["findings"]:
+            yield describe(finding["behaviour"])
+            verdict = finding["verdict"]
+            if "Proven" not in verdict:
+                yield f"  {next(iter(verdict))}, no proven cause"
+            else:
+                for i, cause in enumerate(verdict["Proven"]["causes"]):
+                    names = [f["Package"] for f in cause if isinstance(f, dict) and "Package" in f]
+                    yield ("  Cause  " if not i else "  Or     ") + " and ".join(map(visible, names))
+    else:
+        yield "No reportable behaviour seen in packages that loaded normally."
+    not_checked = imports.get("not_checked") or {}
+    if not_checked:
+        count = len(not_checked)
+        noun, them = ("package", "it") if count == 1 else ("packages", "them")
+        yield f"\nNot checked: {count} {noun} did not load normally, so finding nothing in {them} means nothing."
+        for name in sorted(not_checked):
+            yield f"  {visible(name)}: {visible(not_checked[name])}"
+
+
+def changes(result):
+    imports = result.get("imports")
+    if imports:
+        yield "When installed"
+    yield from diff_lines(result, result["comparison"])
+    if imports:
+        yield from import_lines(imports)
+    else:
         yield "Only the install was checked, not code that runs when a package is imported."
 
 
-def summary(result, receipt):
+def has_active_findings(section):
+    return bool(section["findings"]) or section["untested"] is not None or bool(section["unsettled"])
+
+
+def has_active_diff(diff):
+    return bool(diff["new"]) or diff["new_untested"] or bool(diff["new_unsettled"])
+
+
+def read_tail(path, limit=60000):
+    if not path.is_file():
+        return ""
+    with path.open("rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        size = stream.tell()
+        stream.seek(max(0, size - limit * 4))
+        return stream.read().decode("utf-8", errors="replace")[-limit:]
+
+
+def summary(result, receipt, stderr=""):
     if result is None or result["error"] is not None:
+        reason = ""
+        if result is not None and result.get("error"):
+            reason = str(result["error"])
+        elif stderr.strip():
+            reason = stderr.strip()
+        elif receipt.strip():
+            reason = receipt.strip()
+        if reason:
+            escaped = escape("\n".join(visible(line) for line in reason.splitlines()))
+            return f"## Whydunit\n\nInvestigation incomplete.\n\n<pre><code>{escaped}</code></pre>\n\nSee the job log for details.\n", False
         return "## Whydunit\n\nInvestigation incomplete. See the job log for details.\n", False
     diff = result["comparison"]
+    imports = result.get("imports")
     if diff is None:
         text = "\n".join(visible(line) for line in receipt.split("\n"))
-        active = bool(result["findings"]) or result["untested"] is not None or bool(result["unsettled"])
+        active = has_active_findings(result) or (bool(imports) and has_active_findings(imports))
     else:
         text = "\n".join(changes(result))
-        active = bool(diff["new"]) or diff["new_untested"] or bool(diff["new_unsettled"])
-    # One HTML block, even across blank lines. No raw mentions or Markdown links.
-    escaped = html.escape(text, quote=False).translate(str.maketrans({c: f"&#{ord(c)};" for c in "\n\r@[]!:#\x60"}))
-    if len(escaped) > 60000:
-        escaped = escaped[:60000] + "… See the HTML report for more."
-    return f"## Whydunit\n\n<pre><code>{escaped}</code></pre>\n", active
+        imp_diff = imports.get("comparison") if imports else None
+        active = has_active_diff(diff) or (imp_diff is not None and has_active_diff(imp_diff))
+    return f"## Whydunit\n\n<pre><code>{escape(text)}</code></pre>\n", active
 
 
 if __name__ == "__main__":
     folder = Path(sys.argv[1])
     result = None
+    result_path = folder / "result.json"
     if sys.argv[2] in ("0", "1"):
-        result = json.loads((folder / "result.json").read_text(encoding="utf-8"))
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+    elif result_path.is_file():
+        try:
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            result = None
+        # The result was saved, but the run failed after it. It must not read as a finished check.
+        if result is not None and result.get("error") is None:
+            result = None
     with (folder / "receipt").open(encoding="utf-8") as receipt:
-        body, active = summary(result, receipt.read(60001))
+        stderr_text = "" if result is not None and result.get("error") else read_tail(folder / "stderr")
+        body, active = summary(result, receipt.read(60001), stderr_text)
     (folder / "summary.md").write_text(body, encoding="utf-8")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as job:
         job.write(body)

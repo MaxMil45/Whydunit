@@ -20,7 +20,7 @@ use whydunit::{
     model::{Factor, Factors, Project, RunResult, RunSpec, Runner, Stage},
     progress::Progress,
     receipt::{
-        COMPARES_INSTALLS, NOT_IMPORTED, RETRY_WARNING, printable, render_attention, render_changes, render_comparison, render_imports,
+        NOT_IMPORTED, RETRY_WARNING, printable, render_attention, render_changes, render_comparison, render_imports,
         render_message, report, sarif,
     },
     replay::{conclude_replayed, record, refusal},
@@ -39,7 +39,7 @@ Options:
   --allow-downloads               record the public files an install asks for, then replay them
   --allow-downloads-from <hosts>  the same, but only from these hosts (a.com,b.com)
   --check-imports                 also load the main file of each direct dependency after the install, and watch what
-                                  its code does (compare leaves this part out)
+                                  its code does
   --baseline <file>               compare with an accepted --json result
   --fail-on-findings              exit with 1 for findings, untested cases or doubts (only new ones with a baseline or compare)
   --report <file.html>            save a self-contained HTML report
@@ -68,20 +68,33 @@ fn main() -> ExitCode {
             println!("whydunit {}", env!("CARGO_PKG_VERSION"));
             Ok(true)
         }
-        ["npm", ref rest @ ..] => NpmOptions::parse(rest).context(USAGE).and_then(|options| npm(&options)),
-        ["compare", ref rest @ ..] => CompareOptions::parse(rest).context(USAGE).and_then(|options| compare_results(&options)),
+        ["npm", ref rest @ ..] => NpmOptions::parse(rest)
+            .map_err(|reason| anyhow::anyhow!(UsageError(Some(reason))))
+            .and_then(|options| npm(&options)),
+        ["compare", ref rest @ ..] => CompareOptions::parse(rest)
+            .map_err(|reason| anyhow::anyhow!(UsageError(Some(reason))))
+            .and_then(|options| compare_results(&options)),
         ["gate"] => gate(None),
         ["gate", "--only", id] => gate(Some(id)),
+        ["gate", "--only"] => Err(anyhow::anyhow!(UsageError(Some("Option --only needs a scenario name.".into())))),
+        ["gate", arg, ..] => Err(anyhow::anyhow!(UsageError(Some(format!("Unknown option for gate: {arg}"))))),
         ["runs"] => list_runs(),
         ["runs", "delete", ref names @ ..] if !names.is_empty() => delete_runs(names),
-        _ => Err(anyhow::anyhow!(USAGE)),
+        ["runs", "delete"] => Err(anyhow::anyhow!(UsageError(Some("runs delete needs at least one folder name.".into())))),
+        ["runs", arg, ..] => Err(anyhow::anyhow!(UsageError(Some(format!("Unknown runs subcommand: {arg}"))))),
+        [] => Err(anyhow::anyhow!(UsageError(None))),
+        [arg, ..] if arg.starts_with('-') => Err(anyhow::anyhow!(UsageError(Some(format!("Unknown option: {arg}"))))),
+        [cmd, ..] => Err(anyhow::anyhow!(UsageError(Some(format!("Unknown command: {cmd}"))))),
     };
     match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(error) => {
-            if error.to_string() == USAGE {
-                eprintln!("{USAGE}");
+            if let Some(usage) = error.downcast_ref::<UsageError>() {
+                match &usage.0 {
+                    Some(reason) => eprintln!("{}\n\n{USAGE}", printable(reason)),
+                    None => eprintln!("{USAGE}"),
+                }
             } else {
                 eprintln!("{}", render_message(&format!("{error:#}")));
             }
@@ -89,6 +102,20 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[derive(Debug)]
+struct UsageError(Option<String>);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(reason) => f.write_str(reason),
+            None => f.write_str(USAGE),
+        }
+    }
+}
+
+impl std::error::Error for UsageError {}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct NpmOptions<'a> {
@@ -106,32 +133,37 @@ struct NpmOptions<'a> {
 }
 
 impl<'a> NpmOptions<'a> {
-    fn parse(args: &[&'a str]) -> Option<Self> {
+    fn parse(args: &[&'a str]) -> Result<Self, String> {
         let mut options = Self::default();
         let mut args = args.iter().copied();
         while let Some(arg) = args.next() {
-            let mut value = || args.next().filter(|value| !value.starts_with("--"));
+            let mut value = |flag: &str| {
+                args.next()
+                    .filter(|value| !value.starts_with("--"))
+                    .ok_or_else(|| format!("Option {flag} needs a value."))
+            };
             match arg {
                 "--allow-downloads" => options.allow_downloads = true,
                 "--allow-downloads-from" => {
                     options.allow_downloads = true;
-                    options.hosts.extend(value()?.split(',').map(|host| host.trim().to_lowercase()).filter(|host| !host.is_empty()));
+                    options.hosts.extend(value(arg)?.split(',').map(|host| host.trim().to_lowercase()).filter(|host| !host.is_empty()));
                     if options.hosts.is_empty() {
-                        return None;
+                        return Err("Option --allow-downloads-from needs at least one host.".into());
                     }
                 }
                 "--fail-on-findings" => options.fail_on_findings = true,
                 "--check-imports" => options.check_imports = true,
-                "--baseline" => options.baseline = Some(value()?),
-                "--report" => options.report = Some(value()?),
-                "--sarif" => options.sarif = Some(value()?),
-                "--json" => options.json = Some(value()?),
-                "--log" => options.log = Some(value()?),
-                _ if arg.starts_with('-') || options.folder.is_some() => return None,
+                "--baseline" => options.baseline = Some(value(arg)?),
+                "--report" => options.report = Some(value(arg)?),
+                "--sarif" => options.sarif = Some(value(arg)?),
+                "--json" => options.json = Some(value(arg)?),
+                "--log" => options.log = Some(value(arg)?),
+                _ if arg.starts_with('-') => return Err(format!("Unknown option: {arg}")),
+                _ if options.folder.is_some() => return Err(format!("Unexpected argument: {arg} (only one folder can be given)")),
                 _ => options.folder = Some(arg),
             }
         }
-        Some(options)
+        Ok(options)
     }
 }
 
@@ -144,20 +176,32 @@ struct CompareOptions<'a> {
 }
 
 impl<'a> CompareOptions<'a> {
-    fn parse(args: &[&'a str]) -> Option<Self> {
+    fn parse(args: &[&'a str]) -> Result<Self, String> {
         let mut options = Self::default();
         let mut files = Vec::new();
         let mut args = args.iter().copied();
         while let Some(arg) = args.next() {
             match arg {
                 "--fail-on-findings" => options.fail_on_findings = true,
-                "--json" => options.json = Some(args.next().filter(|file| !file.starts_with('-'))?),
-                _ if arg.starts_with('-') => return None,
+                "--json" => {
+                    options.json = Some(
+                        args.next()
+                            .filter(|file| !file.starts_with('-'))
+                            .ok_or_else(|| "Option --json needs a file path.".to_owned())?,
+                    );
+                }
+                _ if arg.starts_with('-') => return Err(format!("Unknown option: {arg}")),
                 _ => files.push(arg),
             }
         }
-        [options.old, options.new] = files.try_into().ok()?;
-        Some(options)
+        if files.len() < 2 {
+            return Err("compare needs two saved JSON files: <old.json> <new.json>".into());
+        }
+        if files.len() > 2 {
+            return Err(format!("Unexpected argument: {} (compare takes only two files)", files[2]));
+        }
+        [options.old, options.new] = files.try_into().expect("checked length is 2");
+        Ok(options)
     }
 }
 
@@ -209,6 +253,16 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
             bail!("{file} belongs to the project being checked. Choose another file for the result.");
         }
     }
+    let all_files: Vec<_> = options.baseline.into_iter().chain(outputs()).collect();
+    for (i, a) in all_files.iter().enumerate() {
+        for b in &all_files[i + 1..] {
+            if same_file(Path::new(a), Path::new(b)) {
+                bail!("choose separate paths for the baseline and each output file");
+            }
+        }
+    }
+    // Check the folder and lockfile before creating output files or printing anything about a run.
+    let lock = check_project(folder)?;
     for file in outputs() {
         check_writable(file)?;
         if !paths.insert(fs::canonicalize(file)?) {
@@ -216,7 +270,7 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
         }
     }
     let mut run = Run::default();
-    let outcome = investigate(options, &mut run);
+    let outcome = investigate(options, &lock, &mut run);
     let failed = outcome.as_ref().err().map(|error| format!("{error:#}"));
     // A stopped investigation cannot establish that a previous finding is gone.
     let baseline = baseline.filter(|_| outcome.is_ok());
@@ -307,26 +361,25 @@ fn compare_results(options: &CompareOptions) -> anyhow::Result<bool> {
         save(json, &changes)?;
     }
     print!("{}", render_changes(&changes));
-    println!("{COMPARES_INSTALLS}");
     if changes.stopped() {
         bail!("an investigation did not finish, so this comparison is incomplete");
     }
-    if fail_on_findings && changes.attention().fails() {
+    let needs_attention = changes.attention().fails()
+        || changes.import_attention().is_some_and(|diff| diff.fails());
+    if fail_on_findings && needs_attention {
         print!("{}", render_attention(&changes));
         return Ok(false);
     }
     Ok(true)
 }
 
-fn investigate(options: &NpmOptions, run: &mut Run) -> anyhow::Result<()> {
+fn investigate(options: &NpmOptions, lock: &str, run: &mut Run) -> anyhow::Result<()> {
     let folder = Path::new(options.folder.unwrap_or("."));
-    // The first use of Docker can take minutes, which a mistyped folder should not cost.
-    let lock = check_project(folder)?;
-    run.locked = locked(&lock);
+    run.locked = locked(lock);
     let runner = DockerRunner::new(REAL_RUN_LIMIT)?;
     let fetched = Progress::new("Downloading packages without running them").during(|| runner.fetch(folder))?;
     run.packages.clone_from(&fetched.packages);
-    explain(&lock, &mut run.packages);
+    explain(lock, &mut run.packages);
     for package in run.packages.iter().filter(|p| !p.missing_dev_dependencies.is_empty()) {
         eprintln!(
             "Warning: {} {} is a git dependency with a prepare script, and its devDependencies ({}) are not installed offline.",
@@ -723,14 +776,30 @@ mod tests {
             hosts: BTreeSet::from(["a.com".into(), "b.com".into()]),
             ..Default::default()
         };
-        assert_eq!(options, Some(expected));
-        assert_eq!(NpmOptions::parse(&[]), Some(NpmOptions::default()));
+        assert_eq!(options, Ok(expected));
+        assert_eq!(NpmOptions::parse(&[]), Ok(NpmOptions::default()));
     }
 
     #[test]
     fn mistakes_in_options_are_refused() {
-        for args in [&["a", "b"][..], &["--json"], &["--json", "--log", "x"], &["--allow-downloads-from", ","], &["--nope"]] {
-            assert_eq!(NpmOptions::parse(args), None, "{args:?}");
+        for (args, expected) in [
+            (&["a", "b"][..], "Unexpected argument: b"),
+            (&["--json"], "Option --json needs a value"),
+            (&["--json", "--log", "x"], "Option --json needs a value"),
+            (&["--allow-downloads-from", ","], "Option --allow-downloads-from needs at least one host"),
+            (&["--nope"], "Unknown option: --nope"),
+        ] {
+            let error = NpmOptions::parse(args).unwrap_err();
+            assert!(error.contains(expected), "{args:?}: {error}");
+        }
+        for (args, expected) in [
+            (&["a"][..], "compare needs two saved JSON files"),
+            (&["a", "b", "c"], "Unexpected argument: c"),
+            (&["a", "b", "--bad"], "Unknown option: --bad"),
+            (&["a", "--json"], "Option --json needs a file path"),
+        ] {
+            let error = CompareOptions::parse(args).unwrap_err();
+            assert!(error.contains(expected), "{args:?}: {error}");
         }
     }
 

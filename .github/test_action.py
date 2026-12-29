@@ -1,7 +1,13 @@
 import html
+import json
 import os
+import re
+import shutil
 import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from comment import AUTHOR, MARKER, main, update
@@ -77,6 +83,140 @@ class ActionTests(unittest.TestCase):
             self.assertNotIn("stub-token", str(stub.call_args))
             self.assertIn("::warning::", warning.call_args.args[0])
             self.assertIn("pull-requests: write", warning.call_args.args[0])
+
+    def test_imports_in_summary_and_active_flag(self):
+        attack = "</code></pre>\n@team ![x](https://bad) <img> \u202e\x1b[31m"
+        finding = {"behaviour": {"Connect": attack}, "verdict": {"Proven": {"causes": [[{"Package": attack}]]}}}
+        result = {
+            "error": None, "untested": None, "unsettled": [], "influence": {},
+            "packages": [{"location": "tool", "version": "1"}],
+            "findings": [],
+            "comparison": {"new": [], "changed": [], "gone": [], "unchanged": [],
+                           "previous_versions": {}, "new_untested": False, "new_unsettled": []},
+            "imports": {
+                "packages": [{"location": attack, "version": "2"}],
+                "not_checked": {attack: f"failed {attack}"},
+                "findings": [finding],
+                "influence": {attack: {"Influences": {"found": ["NPM_TOKEN"]}}},
+                "untested": None,
+                "unsettled": [],
+                "comparison": {"new": [{"Connect": attack}], "changed": [], "gone": [], "unchanged": [],
+                               "previous_versions": {attack: "1"}, "new_untested": False, "new_unsettled": []},
+            },
+        }
+        body, active = summary(result, "")
+        self.assertTrue(active)
+        self.assertIn("When installed", body)
+        self.assertIn("When imported", body)
+        self.assertIn("Not checked: 1 package did not load normally", html.unescape(body))
+        self.assertIn("Fake secrets affected", body)
+        self.assertNotIn("Only the install was checked", body)
+        self.assertEqual(body.count("</pre>"), 1)
+        for token in ("@team", "![", "https:", "<img>", "\u202e", "\x1b"):
+            self.assertNotIn(token, body)
+
+        # No baseline: active must still be True when only imports have findings.
+        result["comparison"] = None
+        result["imports"]["comparison"] = None
+        _, active = summary(result, "WHEN IMPORTED")
+        self.assertTrue(active)
+        result["imports"]["findings"] = []
+        _, active = summary(result, "WHEN IMPORTED")
+        self.assertFalse(active)
+
+    def test_failed_summary_shows_known_reason_safely(self):
+        attack = "</pre>\n@team ![x](https://bad) <script>\u202e\x1b[31m"
+        body, active = summary({"error": f"Docker is not running {attack}"}, "")
+        self.assertFalse(active)
+        self.assertIn("Docker is not running", body)
+        self.assertEqual(body.count("</pre>"), 1)
+        for token in ("@team", "![", "https:", "<script>", "\u202e", "\x1b"):
+            self.assertNotIn(token, body)
+
+        body, active = summary(None, "", f"nope does not exist {attack}")
+        self.assertFalse(active)
+        self.assertIn("nope does not exist", body)
+        self.assertNotIn("<script>", body)
+
+        body, active = summary(None, "", "")
+        self.assertFalse(active)
+        self.assertEqual(body, "## Whydunit\n\nInvestigation incomplete. See the job log for details.\n")
+
+        # Run summary.py as CI does on exit code 2, verifying result.json error is read.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "result.json").write_text(json.dumps({"error": "missing lockfile"}), encoding="utf-8")
+            (folder / "receipt").write_text("", encoding="utf-8")
+            job_summary = folder / "job.md"
+            gh_output = folder / "out"
+            env = dict(os.environ, GITHUB_STEP_SUMMARY=str(job_summary), GITHUB_OUTPUT=str(gh_output))
+            script = Path(__file__).with_name("summary.py")
+            subprocess.run([sys.executable, str(script), str(folder), "2"], check=True, env=env)
+            written = job_summary.read_text(encoding="utf-8")
+            self.assertIn("missing lockfile", written)
+            self.assertIn("active=false", gh_output.read_text(encoding="utf-8"))
+
+            # A failure after a clean result was saved is still a failure.
+            (folder / "result.json").write_text(json.dumps({"error": None}), encoding="utf-8")
+            (folder / "stderr").write_text("could not write report.html", encoding="utf-8")
+            job_summary.write_text("", encoding="utf-8")
+            subprocess.run([sys.executable, str(script), str(folder), "2"], check=True, env=env)
+            late = html.unescape(job_summary.read_text(encoding="utf-8"))
+            self.assertIn("Investigation incomplete", late)
+            self.assertIn("could not write report.html", late)
+
+            # When result.json does not exist on exit 2, stderr gives the reason.
+            (folder / "result.json").unlink()
+            (folder / "stderr").write_text("Unknown option: --nope", encoding="utf-8")
+            job_summary.write_text("", encoding="utf-8")
+            subprocess.run([sys.executable, str(script), str(folder), "2"], check=True, env=env)
+            self.assertIn("Unknown option: --nope", html.unescape(job_summary.read_text(encoding="utf-8")))
+
+    def test_action_check_imports_input(self):
+        action_path = Path(__file__).resolve().parent.parent / "action.yml"
+        text = action_path.read_text(encoding="utf-8")
+        match = re.search(
+            r"  check-imports:\s+description: [^\n]+\s+default: '([^']+)'",
+            text,
+        )
+        self.assertIsNotNone(match)
+        default_value = match.group(1)
+        self.assertEqual(default_value, "false")
+        self.assertIn("CHECK_IMPORTS: ${{ inputs.check-imports }}", text)
+        case_match = re.search(r'(case "\$CHECK_IMPORTS" in.*?esac)', text, re.DOTALL)
+        self.assertIsNotNone(case_match)
+        snippet = case_match.group(1)
+
+        candidates = [
+            shutil.which("bash"),
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+        ]
+        bash = None
+        for candidate in candidates:
+            if candidate and Path(candidate).is_file():
+                probe = subprocess.run([candidate, "-c", "true"], capture_output=True)
+                if probe.returncode == 0:
+                    bash = candidate
+                    break
+        if bash is None:
+            return
+        for value, expected_code, expects_flag in [
+            (default_value, 0, False),
+            ("false", 0, False),
+            ("true", 0, True),
+            ("", 2, False),
+            ("yes", 2, False),
+            ("1", 2, False),
+            ("--bad", 2, False),
+        ]:
+            cmd = f'args=(); CHECK_IMPORTS="$1"; {snippet}; echo "${{args[*]}}"'
+            proc = subprocess.run([bash, "-c", cmd, "_", value], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, expected_code, f"value={value!r}: {proc.stderr}")
+            if expected_code == 0:
+                self.assertEqual("--check-imports" in proc.stdout, expects_flag, f"value={value!r}: {proc.stdout}")
+            else:
+                self.assertIn("check-imports must be true or false", proc.stderr)
 
 
 if __name__ == "__main__":
