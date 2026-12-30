@@ -21,6 +21,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: python3 .github/test_action.py
@@ -31,6 +34,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.88 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo +1.88 check --locked --all-targets
   containers:
     if: ${{ !inputs.installs }}
@@ -38,7 +44,33 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked -- --ignored --test-threads=1 --nocapture
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --locked --no-run
+      # This builds the image the other parts use, so it goes first.
+      - run: cargo test --locked --test image -- --ignored --test-threads=1 --nocapture
+      # Everything else marked as needing containers. The import tests are the slowest, so each has a process
+      # of its own beside the rest. Each process names its containers after itself.
+      - run: |
+          cargo test --locked --test imports -- --ignored --list | sed -n 's/: test$//p' > imports
+          test -s imports
+          pids=()
+          while read -r name; do
+            cargo test --locked --test imports -- --ignored --exact "$name" --nocapture < /dev/null > "$name.log" 2>&1 &
+            pids+=($!)
+          done < imports
+          targets=(--lib --bins)
+          for file in tests/*.rs; do
+            part=$(basename "$file" .rs)
+            case $part in image|imports) ;; *) targets+=(--test "$part") ;; esac
+          done
+          cargo test --locked "${targets[@]}" -- --ignored --test-threads=1 --nocapture < /dev/null > rest.log 2>&1 &
+          pids+=($!)
+          failed=0
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          for log in *.log; do echo "::group::$log"; cat "$log"; echo "::endgroup::"; done
+          exit $failed
   # The action as other projects use it: one real install, then the same again as its own baseline.
   action:
     if: ${{ !inputs.installs }}
