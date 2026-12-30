@@ -309,3 +309,5 @@ input and comparing executions.
 ## Licence
 
 [MIT](LICENSE)
+
+[Project roadmap](ROADMAP.md)

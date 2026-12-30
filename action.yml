@@ -20,6 +20,12 @@ inputs:
     description: Keep one summary comment on pull requests (requires pull-requests write)
     default: 'false'
 outputs:
+  install-status:
+    description: Install coverage (finished, incomplete or failed)
+    value: ${{ steps.check.outputs.install-status }}
+  import-status:
+    description: Import coverage (finished, incomplete, not-recorded or failed)
+    value: ${{ steps.check.outputs.import-status }}
   html:
     description: Path to the standalone HTML report
     value: ${{ steps.check.outputs.html }}

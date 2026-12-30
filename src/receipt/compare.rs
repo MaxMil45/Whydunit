@@ -126,6 +126,18 @@ fn write_changes(text: &mut String, changes: &Changes) -> std::fmt::Result {
             "What an incomplete result does not show may still happen.\n"
         )?;
     }
+    for (name, c) in [("Old", &changes.old_coverage), ("New", &changes.new_coverage)] {
+        let install = if c.install_incomplete { "incomplete" } else { "finished" };
+        write!(text, "{name}: install {install}, ")?;
+        match (c.import_targets, c.imports_not_checked, c.imports_incomplete) {
+            (Some(total), Some(missed), Some(incomplete)) => {
+                let status = if incomplete { "incomplete" } else { "finished" };
+                writeln!(text, "imports {status} ({total} targeted, {missed} not checked)")?;
+            }
+            _ => writeln!(text, "imports not recorded")?,
+        }
+    }
+    writeln!(text)?;
     let [new, gone, changed, unsure] = counts;
     writeln!(
         text,

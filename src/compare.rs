@@ -114,6 +114,24 @@ pub struct ImportChanges<'a> {
 }
 
 #[derive(Serialize)]
+pub struct Coverage {
+    pub install_incomplete: bool,
+    pub import_targets: Option<usize>,
+    pub imports_not_checked: Option<usize>,
+    pub imports_incomplete: Option<bool>,
+}
+
+fn coverage(result: &Baseline) -> Coverage {
+    let imports = result.imports.as_ref();
+    Coverage {
+        install_incomplete: result.error.is_some() || install_side(result).is_incomplete(),
+        import_targets: imports.map(|i| i.packages.len()),
+        imports_not_checked: imports.map(|i| i.not_checked.len()),
+        imports_incomplete: imports.map(|i| !i.not_checked.is_empty() || i.conclusions.is_incomplete()),
+    }
+}
+
+#[derive(Serialize)]
 pub struct Changes<'a> {
     version: &'static str,
     #[serde(skip)]
@@ -128,6 +146,8 @@ pub struct Changes<'a> {
     pub files: Option<Vec<FileChange<'a>>>,
     pub processes: Option<Vec<ProcessChange<'a>>>,
     pub behaviours: Vec<Difference<'a>>,
+    pub old_coverage: Coverage,
+    pub new_coverage: Coverage,
     pub imports_status: ImportsStatus,
     pub imports: Option<ImportChanges<'a>>,
 }
@@ -229,6 +249,8 @@ pub fn compare<'a>(old: &'a Baseline, new: &'a Baseline) -> Changes<'a> {
         files: files(old).zip(files(new)).map(|(a, b)| changed_files(&a, &b)),
         processes: processes(old_side, new_side),
         behaviours: behaviours(old_side, new_side),
+        old_coverage: coverage(old),
+        new_coverage: coverage(new),
         imports_status,
         imports,
     }
@@ -1085,7 +1107,10 @@ mod tests {
         let only_old = compare(&with_imports_b, &plain_b);
         assert_eq!(only_old.imports_status, ImportsStatus::OnlyOld);
         assert!(only_old.import_attention().is_none());
+        assert!(only_old.old_coverage.import_targets.is_some());
+        assert_eq!(only_old.new_coverage.import_targets, None);
         let text = render_changes(&only_old);
+        assert!(text.contains("imports not recorded"));
         assert!(text.contains("only the old result checked"), "{text}");
         assert!(text.contains("1 import finding that was not compared"), "{text}");
 

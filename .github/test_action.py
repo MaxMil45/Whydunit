@@ -11,10 +11,50 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from comment import AUTHOR, MARKER, main, update
-from summary import summary
+from summary import coverage_status, summary
 
 
 class ActionTests(unittest.TestCase):
+    def test_coverage_outputs(self):
+        self.assertEqual(coverage_status({}), ("finished", "not-recorded"))
+        self.assertEqual(coverage_status({"untested": [], "imports": {}}), ("incomplete", "finished"))
+        for imports in ({"not_checked": ["x"]}, {"unsettled": ["y"]}):
+            self.assertEqual(coverage_status({"imports": imports}), ("finished", "incomplete"))
+
+    def test_older_report_without_coverage_fields_stays_explicit(self):
+        old_report = {
+            "error": None,
+            "untested": None,
+            "unsettled": [],
+            "influence": {},
+            "packages": [{"location": "demo", "version": "1.0.0"}],
+            "findings": [],
+            "comparison": {
+                "new": [], "changed": [], "gone": [], "unchanged": [],
+                "previous_versions": {}, "new_untested": False, "new_unsettled": [],
+            },
+        }
+        body, active = summary(old_report, "")
+        self.assertFalse(active)
+        self.assertIn("Install finished, imports not recorded", body)
+        self.assertIn("Only the install was checked", body)
+        self.assertEqual(coverage_status(old_report), ("finished", "not-recorded"))
+
+        # Missing import checks must mark imports incomplete even with zero findings.
+        with_gap = dict(old_report, imports={
+            "packages": [{"location": "demo", "version": "1.0.0"}],
+            "not_checked": {"demo": "ImportError: missing native lib"},
+            "findings": [],
+            "influence": {},
+            "untested": None,
+            "unsettled": [],
+        })
+        gap_body, gap_active = summary(with_gap, "")
+        self.assertFalse(gap_active)
+        self.assertEqual(coverage_status(with_gap), ("finished", "incomplete"))
+        self.assertIn("1 targeted, 1 not checked", gap_body)
+        self.assertIn("means nothing", gap_body)
+
     def test_diff_and_hostile_strings(self):
         attack = "</code></pre>\n\n@team ![x](https://bad) <img> &#64;name \x60\x60\x60 \u202e"
         new = {"Connect": attack}
@@ -108,6 +148,7 @@ class ActionTests(unittest.TestCase):
         self.assertTrue(active)
         self.assertIn("When installed", body)
         self.assertIn("When imported", body)
+        self.assertIn("Install finished, imports incomplete (1 targeted, 1 not checked)", body)
         self.assertIn("Not checked: 1 package did not load normally", html.unescape(body))
         self.assertIn("Fake secrets affected", body)
         self.assertNotIn("Only the install was checked", body)
@@ -154,7 +195,10 @@ class ActionTests(unittest.TestCase):
             subprocess.run([sys.executable, str(script), str(folder), "2"], check=True, env=env)
             written = job_summary.read_text(encoding="utf-8")
             self.assertIn("missing lockfile", written)
-            self.assertIn("active=false", gh_output.read_text(encoding="utf-8"))
+            output = gh_output.read_text(encoding="utf-8")
+            self.assertIn("active=false", output)
+            self.assertIn("install-status=failed", output)
+            self.assertIn("import-status=failed", output)
 
             # A failure after a clean result was saved is still a failure.
             (folder / "result.json").write_text(json.dumps({"error": None}), encoding="utf-8")

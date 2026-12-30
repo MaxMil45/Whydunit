@@ -131,6 +131,32 @@ def read_tail(path, limit=60000):
         return stream.read().decode("utf-8", errors="replace")[-limit:]
 
 
+def coverage_status(result):
+    if result is None or result.get("error") is not None:
+        return "failed", "failed"
+
+    def incomplete(section):
+        return section.get("untested") is not None or bool(section.get("unsettled"))
+
+    install = "incomplete" if incomplete(result) else "finished"
+    imports = result.get("imports")
+    if imports is None:
+        return install, "not-recorded"
+    missed = len(imports.get("not_checked") or {})
+    status = "incomplete" if missed or incomplete(imports) else "finished"
+    return install, status
+
+
+def coverage(result):
+    install, status = coverage_status(result)
+    imports = result.get("imports")
+    if imports is None:
+        return f"Install {install}, imports not recorded"
+    missed = len(imports.get("not_checked") or {})
+    targets = len(imports.get("packages") or [])
+    return f"Install {install}, imports {status} ({targets} targeted, {missed} not checked)"
+
+
 def summary(result, receipt, stderr=""):
     if result is None or result["error"] is not None:
         reason = ""
@@ -153,6 +179,7 @@ def summary(result, receipt, stderr=""):
         text = "\n".join(changes(result))
         imp_diff = imports.get("comparison") if imports else None
         active = has_active_diff(diff) or (imp_diff is not None and has_active_diff(imp_diff))
+    text = coverage(result) + "\n\n" + text
     return f"## Whydunit\n\n<pre><code>{escape(text)}</code></pre>\n", active
 
 
@@ -178,4 +205,7 @@ if __name__ == "__main__":
         job.write(body)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
         print(f"summary={folder}/summary.md", file=outputs)
+        install, imports = coverage_status(result)
+        print(f"install-status={install}", file=outputs)
+        print(f"import-status={imports}", file=outputs)
         print(f"active={str(active).lower()}", file=outputs)
