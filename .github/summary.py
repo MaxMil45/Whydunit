@@ -197,9 +197,14 @@ if __name__ == "__main__":
         # The result was saved, but the run failed after it. It must not read as a finished check.
         if result is not None and result.get("error") is None:
             result = None
-    with (folder / "receipt").open(encoding="utf-8") as receipt:
-        stderr_text = "" if result is not None and result.get("error") else read_tail(folder / "stderr")
-        body, active = summary(result, receipt.read(60001), stderr_text)
+    receipt_path = folder / "receipt"
+    if receipt_path.is_file():
+        with receipt_path.open(encoding="utf-8") as receipt:
+            receipt_text = receipt.read(60001)
+    else:
+        receipt_text = ""
+    stderr_text = "" if result is not None and result.get("error") else read_tail(folder / "stderr")
+    body, active = summary(result, receipt_text, stderr_text)
     (folder / "summary.md").write_text(body, encoding="utf-8")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as job:
         job.write(body)

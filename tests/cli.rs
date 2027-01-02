@@ -176,6 +176,41 @@ fn an_aborted_run_saves_an_incomplete_report() {
 }
 
 #[test]
+fn does_not_leave_empty_output_files_when_a_run_fails_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project();
+    let folder = project.path().to_str().unwrap();
+
+    // When Docker is unavailable, --log is never written and must not stay as an empty file.
+    let json = dir.path().join("result.json");
+    let log = dir.path().join("evidence.json");
+    let (code, _) = whydunit(&["npm", folder, "--json", json.to_str().unwrap(), "--log", log.to_str().unwrap()]);
+    assert_eq!(code, Some(2));
+    assert!(json.exists() && std::fs::metadata(&json).unwrap().len() > 0);
+    assert!(!log.exists(), "empty --log file should be removed");
+
+    // A pre-existing --log file must never be deleted.
+    std::fs::write(&log, "keep existing log").unwrap();
+    let (code, _) = whydunit(&["npm", folder, "--log", log.to_str().unwrap()]);
+    assert_eq!(code, Some(2));
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "keep existing log");
+
+    // If a later output fails check_writable, earlier newly created files must be cleaned up.
+    let first = dir.path().join("first.json");
+    let bad = dir.path().join("no-such-dir").join("second.html");
+    let (code, message) = whydunit(&["npm", folder, "--json", first.to_str().unwrap(), "--report", bad.to_str().unwrap()]);
+    assert_eq!(code, Some(2));
+    assert!(message.contains("could not write"), "{message}");
+    assert!(!first.exists(), "newly created earlier output file should be removed");
+
+    // A pre-existing earlier output file must be kept when a later output fails check_writable.
+    std::fs::write(&first, "keep existing json").unwrap();
+    let (code, _) = whydunit(&["npm", folder, "--json", first.to_str().unwrap(), "--report", bad.to_str().unwrap()]);
+    assert_eq!(code, Some(2));
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "keep existing json");
+}
+
+#[test]
 fn baseline_is_checked_before_docker_or_output_files() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("accepted.json");

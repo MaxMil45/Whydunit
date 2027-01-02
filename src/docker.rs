@@ -147,8 +147,8 @@ struct Exit {
     exit_code: i32,
 }
 
-/// Checks everything that can be checked without Docker, and returns the lockfile.
-pub fn check_project(folder: &Path) -> anyhow::Result<String> {
+/// Checks everything that can be checked without Docker, and returns the parsed lockfile.
+pub fn check_project(folder: &Path) -> anyhow::Result<serde_json::Value> {
     if !folder.try_exists().with_context(|| format!("could not read {}", folder.display()))? {
         bail!("{} does not exist", folder.display());
     }
@@ -159,18 +159,19 @@ pub fn check_project(folder: &Path) -> anyhow::Result<String> {
         Ok(contents) => {
             // npm skips this mark too.
             let json = contents.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&contents);
-            if let Err(error) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(json) {
-                bail!("{} is empty, damaged or not a JSON object: {error}. Repair it and try again.", folder.join(file).display());
+            match serde_json::from_slice::<serde_json::Value>(json) {
+                Ok(value) if value.is_object() => Ok(value),
+                Ok(_) => bail!("{} is empty, damaged or not a JSON object: expected a JSON object. Repair it and try again.", folder.join(file).display()),
+                Err(error) => bail!("{} is empty, damaged or not a JSON object: {error}. Repair it and try again.", folder.join(file).display()),
             }
-            Ok(contents)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!("{} has no {file}. {advice}", folder.display()),
         Err(error) => Err(error).with_context(|| format!("could not read {}", folder.join(file).display())),
     };
     let [package, lock] = PROJECT_FILES;
     read(package, "Choose the folder of an npm project.")?;
-    let lock = String::from_utf8(read(lock, &lockfile_advice(folder))?)?;
-    let local = crate::lockfile::local_packages(&lock);
+    let lock = read(lock, &lockfile_advice(folder))?;
+    let local = crate::lockfile::local_packages_in(&lock);
     if let Some(first) = local.first() {
         let more = if local.len() > 1 { format!(" and {} more", local.len() - 1) } else { String::new() };
         bail!(
