@@ -58,8 +58,15 @@ pub fn is_git_resolved(value: &str) -> bool {
 
 /// Dependencies that live on this computer (workspaces, linked folders and `file:` packages), by name.
 pub fn local_packages(contents: &str) -> BTreeSet<String> {
+    let Ok(lock) = serde_json::from_str::<Value>(contents.trim_start_matches('\u{feff}')) else {
+        return BTreeSet::new();
+    };
+    local_packages_in(&lock)
+}
+
+/// Same as [`local_packages`], for a lockfile that has already been parsed.
+pub fn local_packages_in(lock: &Value) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
-    let Ok(lock) = serde_json::from_str::<Value>(contents.trim_start_matches('\u{feff}')) else { return found };
     let is_file = |value: &Value| value.as_str().is_some_and(|value| value.starts_with("file:"));
     // Version 2 lockfiles have both lists. Version 3 has only `packages`, version 1 only `dependencies`.
     if let Some(entries) = lock["packages"].as_object() {
@@ -115,6 +122,12 @@ pub fn git_locations(contents: &str) -> BTreeSet<String> {
 
 /// Every copy in the lockfile by install path, including those with no install script.
 pub fn locked(contents: &str) -> Option<BTreeMap<String, Locked>> {
+    let lock: Value = serde_json::from_str(contents.trim_start_matches('\u{feff}')).ok()?;
+    locked_in(&lock)
+}
+
+/// Same as [`locked`], for a lockfile that has already been parsed.
+pub fn locked_in(lock: &Value) -> Option<BTreeMap<String, Locked>> {
     fn describe(entry: &Value) -> Locked {
         let text = |key: &str| entry[key].as_str();
         // The rest of a git address is left out, since it can hold a password.
@@ -134,7 +147,6 @@ pub fn locked(contents: &str) -> Option<BTreeMap<String, Locked>> {
             found.insert(location, describe(entry));
         }
     }
-    let lock: Value = serde_json::from_str(contents.trim_start_matches('\u{feff}')).ok()?;
     let mut found = BTreeMap::new();
     match lock["lockfileVersion"].as_u64()? {
         1 => nested(lock["dependencies"].as_object().unwrap_or(&Map::new()), "", &mut found),
@@ -154,6 +166,11 @@ type Parents<'a> = BTreeMap<&'a str, Vec<&'a str>>;
 
 pub fn explain(contents: &str, packages: &mut [Package]) {
     let Ok(lock) = serde_json::from_str::<Value>(contents.trim_start_matches('\u{feff}')) else { return };
+    explain_in(&lock, packages);
+}
+
+/// Same as [`explain`], for a lockfile that has already been parsed.
+pub fn explain_in(lock: &Value, packages: &mut [Package]) {
     if !matches!(lock["lockfileVersion"].as_u64(), Some(2 | 3)) {
         return;
     }

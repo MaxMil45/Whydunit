@@ -16,7 +16,7 @@ use whydunit::{
     docker::{self, DockerRunner, PROJECT_FILES, Package, check_project},
     gate::{Outcome, conditions, passes, run_scenario},
     imports::{self, Imports},
-    lockfile::{Locked, explain, locked},
+    lockfile::{Locked, explain_in, locked_in},
     model::{Factor, Factors, Project, RunResult, RunSpec, Runner, Stage},
     progress::Progress,
     receipt::{
@@ -205,10 +205,34 @@ impl<'a> CompareOptions<'a> {
     }
 }
 
+/// Removes a newly created output file if the run stops before writing anything to it.
+/// A file that already existed before `check_writable` is never removed.
+struct OutputGuard(Option<PathBuf>);
+
+impl OutputGuard {
+    fn keep(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for OutputGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Checks that a result can be saved, since finding out an hour later would waste that
 /// hour. An older result in the file is kept until there is a new one.
-fn check_writable(file: &str) -> anyhow::Result<()> {
-    File::options().create(true).append(true).open(file).map(drop).with_context(|| format!("could not write {file}"))
+fn check_writable(file: &str) -> anyhow::Result<OutputGuard> {
+    match File::options().write(true).create_new(true).open(file) {
+        Ok(_) => Ok(OutputGuard(Some(PathBuf::from(file)))),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            File::options().append(true).open(file).map(|_| OutputGuard(None)).with_context(|| format!("could not write {file}"))
+        }
+        Err(error) => Err(error).with_context(|| format!("could not write {file}")),
+    }
 }
 
 /// Whether both paths lead to the same file, which need not exist yet.
@@ -263,14 +287,17 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
     }
     // Check the folder and lockfile before creating output files or printing anything about a run.
     let lock = check_project(folder)?;
+    let mut json_guard = options.json.map(check_writable).transpose()?;
+    let mut report_guard = options.report.map(check_writable).transpose()?;
+    let mut log_guard = options.log.map(check_writable).transpose()?;
+    let mut sarif_guard = options.sarif.map(check_writable).transpose()?;
     for file in outputs() {
-        check_writable(file)?;
         if !paths.insert(fs::canonicalize(file)?) {
             bail!("choose separate paths for the baseline and each output file");
         }
     }
     let mut run = Run::default();
-    let outcome = investigate(options, &lock, &mut run);
+    let outcome = investigate(options, &lock, &mut run, log_guard.as_mut());
     let failed = outcome.as_ref().err().map(|error| format!("{error:#}"));
     // A stopped investigation cannot establish that a previous finding is gone.
     let baseline = baseline.filter(|_| outcome.is_ok());
@@ -300,14 +327,23 @@ fn npm(options: &NpmOptions) -> anyhow::Result<bool> {
             "imports": imports,
         });
         save(json, &result)?;
+        if let Some(guard) = json_guard.as_mut() {
+            guard.keep();
+        }
     }
     if let Some(file) = options.sarif {
         let lock = Path::new(options.folder.unwrap_or(".")).join("package-lock.json");
         save(file, &sarif(&lock, packages, conclusions, failed.as_deref(), imports))?;
+        if let Some(guard) = sarif_guard.as_mut() {
+            guard.keep();
+        }
     }
     if let Some(file) = options.report {
         let page = report(packages, conclusions, failed.as_deref(), downloaded, retry.as_deref(), comparison.as_ref(), imports);
         fs::write(file, page).with_context(|| format!("could not write {file}"))?;
+        if let Some(guard) = report_guard.as_mut() {
+            guard.keep();
+        }
     }
     let import_doubts = imports.is_some_and(|i| i.conclusions.is_incomplete());
     if failed.is_some() || conclusions.is_incomplete() || import_doubts {
@@ -353,12 +389,16 @@ fn compare_results(options: &CompareOptions) -> anyhow::Result<bool> {
     let (before, after) = (load(old)?, load(new)?);
     let changes = compare(&before, &after);
     if let Some(json) = json {
-        check_writable(json)?;
+        if same_file(Path::new(json), Path::new(old)) || same_file(Path::new(json), Path::new(new)) {
+            bail!("choose a separate path for the output file");
+        }
+        let mut guard = check_writable(json)?;
         let output = fs::canonicalize(json)?;
         if output == fs::canonicalize(old)? || output == fs::canonicalize(new)? {
             bail!("choose a separate path for the output file");
         }
         save(json, &changes)?;
+        guard.keep();
     }
     print!("{}", render_changes(&changes));
     if changes.stopped() {
@@ -373,13 +413,13 @@ fn compare_results(options: &CompareOptions) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-fn investigate(options: &NpmOptions, lock: &str, run: &mut Run) -> anyhow::Result<()> {
+fn investigate(options: &NpmOptions, lock: &serde_json::Value, run: &mut Run, log_guard: Option<&mut OutputGuard>) -> anyhow::Result<()> {
     let folder = Path::new(options.folder.unwrap_or("."));
-    run.locked = locked(lock);
+    run.locked = locked_in(lock);
     let runner = DockerRunner::new(REAL_RUN_LIMIT)?;
     let fetched = Progress::new("Downloading packages without running them").during(|| runner.fetch(folder))?;
     run.packages.clone_from(&fetched.packages);
-    explain(lock, &mut run.packages);
+    explain_in(lock, &mut run.packages);
     for package in run.packages.iter().filter(|p| !p.missing_dev_dependencies.is_empty()) {
         eprintln!(
             "Warning: {} {} is a git dependency with a prepare script, and its devDependencies ({}) are not installed offline.",
@@ -392,6 +432,9 @@ fn investigate(options: &NpmOptions, lock: &str, run: &mut Run) -> anyhow::Resul
     let outcome = check_both(options, folder, &runner, &fetched.project(), run, &mut records);
     if let Some(log) = options.log {
         write_runs(Path::new(log), &records)?;
+        if let Some(guard) = log_guard {
+            guard.keep();
+        }
     }
     outcome
 }

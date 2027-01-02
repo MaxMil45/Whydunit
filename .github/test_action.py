@@ -216,6 +216,19 @@ class ActionTests(unittest.TestCase):
             subprocess.run([sys.executable, str(script), str(folder), "2"], check=True, env=env)
             self.assertIn("Unknown option: --nope", html.unescape(job_summary.read_text(encoding="utf-8")))
 
+            # Missing receipt file (for example when input check or build fails) must not crash.
+            (folder / "receipt").unlink()
+            (folder / "stderr").write_text("error[E0425]: build broke", encoding="utf-8")
+            job_summary.write_text("", encoding="utf-8")
+            gh_output.write_text("", encoding="utf-8")
+            subprocess.run([sys.executable, str(script), str(folder), "101"], check=True, env=env)
+            self.assertIn("error[E0425]: build broke", html.unescape(job_summary.read_text(encoding="utf-8")))
+            output = gh_output.read_text(encoding="utf-8")
+            self.assertIn("active=false", output)
+            self.assertIn("install-status=failed", output)
+            self.assertIn("import-status=failed", output)
+            self.assertIn("summary=", output)
+
     def test_action_check_imports_input(self):
         action_path = Path(__file__).resolve().parent.parent / "action.yml"
         text = action_path.read_text(encoding="utf-8")
@@ -227,9 +240,15 @@ class ActionTests(unittest.TestCase):
         default_value = match.group(1)
         self.assertEqual(default_value, "false")
         self.assertIn("CHECK_IMPORTS: ${{ inputs.check-imports }}", text)
-        case_match = re.search(r'(case "\$CHECK_IMPORTS" in.*?esac)', text, re.DOTALL)
-        self.assertIsNotNone(case_match)
-        snippet = case_match.group(1)
+        helper_match = re.search(r"(fail_with_summary\(\) \{.*?\n        \})", text, re.DOTALL)
+        self.assertIsNotNone(helper_match)
+        helper = helper_match.group(1)
+        checks_match = re.search(r'(if \[\[ -z "\$FOLDER".*?)        # Build from the action directory', text, re.DOTALL)
+        self.assertIsNotNone(checks_match)
+        checks = checks_match.group(1)
+        build_match = re.search(r"(# Build from the action directory.*?rm -f \"\$out/stderr\")", text, re.DOTALL)
+        self.assertIsNotNone(build_match)
+        build_block = build_match.group(1)
 
         candidates = [
             shutil.which("bash"),
@@ -245,6 +264,11 @@ class ActionTests(unittest.TestCase):
                     break
         if bash is None:
             return
+        # On Windows, prefer Git Bash when system32/bash.exe is a WSL launcher without Python.
+        if Path(r"C:\Program Files\Git\bin\bash.exe").is_file():
+            bash = r"C:\Program Files\Git\bin\bash.exe"
+        repo = action_path.parent.as_posix()
+        py = Path(sys.executable).as_posix()
         for value, expected_code, expects_flag in [
             (default_value, 0, False),
             ("false", 0, False),
@@ -254,13 +278,79 @@ class ActionTests(unittest.TestCase):
             ("1", 2, False),
             ("--bad", 2, False),
         ]:
-            cmd = f'args=(); CHECK_IMPORTS="$1"; {snippet}; echo "${{args[*]}}"'
-            proc = subprocess.run([bash, "-c", cmd, "_", value], capture_output=True, text=True)
-            self.assertEqual(proc.returncode, expected_code, f"value={value!r}: {proc.stderr}")
-            if expected_code == 0:
-                self.assertEqual("--check-imports" in proc.stdout, expects_flag, f"value={value!r}: {proc.stdout}")
-            else:
-                self.assertIn("check-imports must be true or false", proc.stderr)
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "out"
+                out.mkdir()
+                job_summary = Path(tmp) / "job.md"
+                gh_output = Path(tmp) / "gh_out"
+                cmd = (
+                    f'set -euo pipefail; out="{out.as_posix()}"; GITHUB_ACTION_PATH="{repo}"; '
+                    f'python3() {{ "{py}" "$@"; }}; '
+                    f'FOLDER="."; BASELINE=""; HOSTS=""; CHECK_IMPORTS="$1"; FAIL="false"; '
+                    f'{helper}\n{checks}\necho "${{args[*]}}"'
+                )
+                env = dict(os.environ, GITHUB_STEP_SUMMARY=str(job_summary), GITHUB_OUTPUT=str(gh_output))
+                proc = subprocess.run([bash, "-c", cmd, "_", value], capture_output=True, text=True, env=env)
+                self.assertEqual(proc.returncode, expected_code, f"value={value!r}: {proc.stderr}")
+                if expected_code == 0:
+                    self.assertEqual("--check-imports" in proc.stdout, expects_flag, f"value={value!r}: {proc.stdout}")
+                else:
+                    self.assertIn("check-imports must be true or false", proc.stderr)
+                    self.assertIn("check-imports must be true or false", html.unescape(job_summary.read_text(encoding="utf-8")))
+                    outputs = gh_output.read_text(encoding="utf-8")
+                    self.assertIn("install-status=failed", outputs)
+                    self.assertIn("import-status=failed", outputs)
+                    self.assertIn("active=false", outputs)
+
+        # A failing input check (dash folder or bad fail-on-findings) writes a summary and failure outputs.
+        for folder_val, fail_val, expected_msg in [
+            ("--oops", "false", "do not start with a dash"),
+            (".", "maybe", "fail-on-findings must be true or false"),
+        ]:
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "out"
+                out.mkdir()
+                job_summary = Path(tmp) / "job.md"
+                gh_output = Path(tmp) / "gh_out"
+                cmd = (
+                    f'set -euo pipefail; out="{out.as_posix()}"; GITHUB_ACTION_PATH="{repo}"; '
+                    f'python3() {{ "{py}" "$@"; }}; '
+                    f'FOLDER="{folder_val}"; BASELINE=""; HOSTS=""; CHECK_IMPORTS="false"; FAIL="{fail_val}"; '
+                    f'{helper}\n{checks}'
+                )
+                env = dict(os.environ, GITHUB_STEP_SUMMARY=str(job_summary), GITHUB_OUTPUT=str(gh_output))
+                proc = subprocess.run([bash, "-c", cmd], capture_output=True, text=True, env=env)
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn(expected_msg, html.unescape(job_summary.read_text(encoding="utf-8")))
+                self.assertIn("install-status=failed", gh_output.read_text(encoding="utf-8"))
+
+        # A failing cargo build writes a summary with its error and failure outputs.
+        for stderr_line, expected_code, expected_text in [
+            ("error: could not compile <bad> @team", 101, "error: could not compile <bad> @team"),
+            ("", 137, "Building Whydunit failed with exit code 137."),
+        ]:
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "out"
+                out.mkdir()
+                job_summary = Path(tmp) / "job.md"
+                gh_output = Path(tmp) / "gh_out"
+                stub = f'cargo() {{ printf "%s" "{stderr_line}" >&2; return {expected_code}; }}; '
+                cmd = (
+                    f'set -euo pipefail; out="{out.as_posix()}"; GITHUB_ACTION_PATH="{repo}"; '
+                    f'python3() {{ "{py}" "$@"; }}; {stub}{helper}\n{build_block}'
+                )
+                env = dict(os.environ, GITHUB_STEP_SUMMARY=str(job_summary), GITHUB_OUTPUT=str(gh_output))
+                proc = subprocess.run([bash, "-c", cmd], capture_output=True, text=True, env=env)
+                self.assertEqual(proc.returncode, expected_code, f"stderr={proc.stderr}")
+                raw = job_summary.read_text(encoding="utf-8")
+                self.assertIn(expected_text, html.unescape(raw))
+                self.assertNotIn("<bad>", raw)
+                self.assertNotIn("@team", raw)
+                outputs = gh_output.read_text(encoding="utf-8")
+                self.assertIn("install-status=failed", outputs)
+                self.assertIn("import-status=failed", outputs)
+                self.assertIn("active=false", outputs)
+                self.assertIn("summary=", outputs)
 
 
 if __name__ == "__main__":

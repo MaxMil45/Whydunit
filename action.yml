@@ -52,9 +52,17 @@ runs:
         echo "html=$out/report.html" >> "$GITHUB_OUTPUT"
         echo "sarif=$out/report.sarif" >> "$GITHUB_OUTPUT"
         echo "json=$out/result.json" >> "$GITHUB_OUTPUT"
+        fail_with_summary() {
+          local code="$1"
+          shift
+          if (( $# > 0 )); then
+            printf '%s\n' "$@" | tee -a "$out/stderr" >&2
+          fi
+          python3 -I "$GITHUB_ACTION_PATH/.github/summary.py" "$out" "$code"
+          exit "$code"
+        }
         if [[ -z "$FOLDER" || "$FOLDER" == -* || "$BASELINE" == -* || "$HOSTS" == -* ]]; then
-          echo "Use a folder and input values that do not start with a dash." >&2
-          exit 2
+          fail_with_summary 2 "Use a folder and input values that do not start with a dash."
         fi
         args=(npm "$FOLDER" --report "$out/report.html" --json "$out/result.json" --sarif "$out/report.sarif")
         if [[ -n "$BASELINE" ]]; then args+=(--baseline "$BASELINE"); fi
@@ -62,16 +70,30 @@ runs:
         case "$CHECK_IMPORTS" in
           true) args+=(--check-imports) ;;
           false) ;;
-          *) echo "check-imports must be true or false" >&2; exit 2 ;;
+          *) fail_with_summary 2 "check-imports must be true or false" ;;
         esac
         case "$FAIL" in
           true) args+=(--fail-on-findings) ;;
           false) ;;
-          *) echo "fail-on-findings must be true or false" >&2; exit 2 ;;
+          *) fail_with_summary 2 "fail-on-findings must be true or false" ;;
         esac
 
         # Build from the action directory so Cargo ignores the project's .cargo/config.
-        (cd "$GITHUB_ACTION_PATH" && cargo build --locked --release --target-dir "$out/build")
+        build_pipe=$(mktemp -u "$out/build-stderr.XXXXXX")
+        mkfifo "$build_pipe"
+        tee "$out/stderr" < "$build_pipe" >&2 &
+        build_tee_pid=$!
+        build_status=0
+        (cd "$GITHUB_ACTION_PATH" && cargo build --locked --release --target-dir "$out/build") 2>"$build_pipe" || build_status=$?
+        wait "$build_tee_pid" || true
+        rm -f "$build_pipe"
+        if (( build_status != 0 )); then
+          if [[ ! -s "$out/stderr" ]]; then
+            printf 'Building Whydunit failed with exit code %s.\n' "$build_status" > "$out/stderr"
+          fi
+          fail_with_summary "$build_status"
+        fi
+        rm -f "$out/stderr"
 
         # Keep package output visible without treating it as runner commands.
         token=$(python3 -I -c 'import uuid; print(uuid.uuid4())')
